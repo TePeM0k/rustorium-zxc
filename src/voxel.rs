@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{IVec3, Vec3, ivec3};
+use glam::{ivec3, IVec3, Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -85,11 +85,13 @@ impl Block {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockHit {
     pub cell: IVec3,
     pub normal: IVec3,
     pub block: Block,
+    /// Distance from the ray origin to the entered face.
+    pub distance: f32,
 }
 
 pub struct VoxelWorld {
@@ -152,6 +154,7 @@ impl VoxelWorld {
         }
 
         let mut normal = IVec3::ZERO;
+        let mut distance = 0.0;
         loop {
             let block = self.get(cell);
             if block != Block::Air {
@@ -159,12 +162,14 @@ impl VoxelWorld {
                     cell,
                     normal,
                     block,
+                    distance,
                 });
             }
             let axis = boundary.min_position();
             if boundary[axis] > reach {
                 return None;
             }
+            distance = boundary[axis];
             cell[axis] += step[axis];
             boundary[axis] += interval[axis];
             normal = IVec3::ZERO;
@@ -204,7 +209,7 @@ pub struct Vertex {
     pub material: u32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -247,6 +252,40 @@ impl Mesh {
             [0, 1, 2, 0, 2, 3]
         };
         self.indices.extend(quad.map(|index| first + index));
+    }
+
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let first = *self.vertices.first()?;
+        let mut min = Vec3::from_array(first.position);
+        let mut max = min;
+        for vertex in &self.vertices[1..] {
+            let position = Vec3::from_array(vertex.position);
+            min = min.min(position);
+            max = max.max(position);
+        }
+        Some((min, max))
+    }
+
+    /// Appends a copy of another mesh with every vertex transformed.
+    pub fn append_transformed(&mut self, source: &Mesh, transform: Mat4) {
+        let normal_transform = transform.inverse().transpose();
+        let offset = self.vertices.len() as u32;
+        for vertex in &source.vertices {
+            self.vertices.push(Vertex {
+                position: transform
+                    .transform_point3(Vec3::from_array(vertex.position))
+                    .to_array(),
+                normal: normal_transform
+                    .transform_vector3(Vec3::from_array(vertex.normal))
+                    .normalize()
+                    .to_array(),
+                uv: vertex.uv,
+                light: vertex.light,
+                material: vertex.material,
+            });
+        }
+        self.indices
+            .extend(source.indices.iter().map(|&index| index + offset));
     }
 
     /// Appends a flat-shaded cuboid in the 0..1 range, used for held tools.
@@ -351,7 +390,8 @@ mod tests {
             Some(BlockHit {
                 cell: ivec3(2, 2, 4),
                 normal: IVec3::Z,
-                block: Block::Stone
+                block: Block::Stone,
+                distance: 1.0,
             })
         );
         assert_eq!(
@@ -359,7 +399,8 @@ mod tests {
             Some(BlockHit {
                 cell: ivec3(2, 2, 2),
                 normal: IVec3::NEG_Z,
-                block: Block::Dirt
+                block: Block::Dirt,
+                distance: 0.5,
             })
         );
     }

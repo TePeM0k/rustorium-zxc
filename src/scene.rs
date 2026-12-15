@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use glam::{IVec2, IVec3, Vec2, Vec3, ivec2, ivec3, vec3};
+use glam::{IVec2, IVec3, Mat4, Quat, Vec2, Vec3, ivec2, ivec3, vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     camera::Perspective,
     character::HandAnimation,
+    effects::{Effects, Smoke, Tracer},
     inventory::{Items, Stack},
-    item::{Item, Pickaxe},
+    item::{Item, Pickaxe, rifle_model},
     player::{Footstep, Movement, Player, PlayerProgress, PlayerView, Vitals},
     voxel::{Block, BlockHit, Mesh, VoxelWorld},
+    weapon::WeaponVertex,
 };
 
 const PLATFORM_TOP: i32 = 12;
@@ -20,6 +22,15 @@ const SPAWN_PITCH: f32 = -0.13;
 const FALL_TEST_PLATFORM_TOP: i32 = 1;
 const VOID_HEIGHT: f32 = -16.0;
 const BLOCK_REACH: f32 = 5.0;
+const RIFLE_REACH: f32 = 90.0;
+const RIFLE_INTERVAL: f32 = 0.075;
+const RIFLE_HIP_SPREAD: f32 = 0.0075;
+const RIFLE_AIM_SPREAD: f32 = 0.0012;
+const RIFLE_BLOOM_PER_SHOT: f32 = 0.0022;
+const RIFLE_BLOOM_MAX: f32 = 0.018;
+const RIFLE_RECOIL: f32 = 2.1;
+/// Front face of the barrel in `models/aek_545.obj`, in model-local space.
+const RIFLE_MUZZLE: Vec3 = vec3(0.0, -0.012, -0.575);
 const WORLD_SIZE: IVec3 = ivec3(80, 32, 72);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -84,6 +95,7 @@ pub struct BlockControls {
     pub place_pressed: bool,
     pub aim_held: bool,
     pub slot: usize,
+    pub first_person: bool,
 }
 
 #[derive(Default)]
@@ -107,8 +119,73 @@ pub struct DroppedItem {
 }
 
 const DROP_GRAVITY: f32 = 18.0;
+const DROP_PICKUP_DELAY: f32 = 0.8;
 const DROP_PICKUP_DISTANCE: f32 = 1.4;
 const DROP_LIFETIME: f32 = 300.0;
+const DROP_VISUAL_SIZE: f32 = 0.55 / 1.5;
+const DROP_RIFLE_SIZE: f32 = DROP_VISUAL_SIZE * 2.0;
+const DROP_RADIUS: f32 = 0.14;
+const DROP_HEIGHT: f32 = 0.28;
+const DROP_COLLISION_EPSILON: f32 = 0.0001;
+const DROP_MAX_STEP: f32 = 0.2;
+
+const ZOOM_MIN: f32 = 1.0;
+const ZOOM_MAX: f32 = 3.0;
+const ZOOM_DEFAULT: f32 = 2.0;
+const ZOOM_STEP: f32 = 0.25;
+const ZOOM_SMOOTHING: f32 = 9.0;
+
+#[derive(Clone, Copy)]
+struct Zoom {
+    enabled: bool,
+    target: f32,
+    current: f32,
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target: ZOOM_DEFAULT,
+            current: ZOOM_MIN,
+        }
+    }
+}
+
+impl Zoom {
+    fn toggle(&mut self) {
+        self.enabled = !self.enabled;
+    }
+
+    /// Returns true when the wheel changed the selected zoom level.
+    fn adjust(&mut self, steps: f32) -> bool {
+        if !self.enabled || steps == 0.0 {
+            return false;
+        }
+        let target = (self.target + steps * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
+        if target == self.target {
+            return false;
+        }
+        self.target = target;
+        true
+    }
+
+    fn step(&mut self, dt: f32) {
+        let goal = if self.enabled { self.target } else { ZOOM_MIN };
+        self.current += (goal - self.current) * (1.0 - (-ZOOM_SMOOTHING * dt).exp());
+        if (goal - self.current).abs() < 0.001 {
+            self.current = goal;
+        }
+    }
+
+    fn factor(self) -> f32 {
+        self.current
+    }
+
+    fn active(self) -> bool {
+        self.enabled
+    }
+}
 
 pub struct Scene {
     world: VoxelWorld,
@@ -118,6 +195,11 @@ pub struct Scene {
     hands: HandAnimation,
     mining: Option<Mining>,
     drops: Vec<DroppedItem>,
+    zoom: Zoom,
+    fire_cooldown: f32,
+    bloom: f32,
+    rng: u64,
+    effects: Effects,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -137,6 +219,11 @@ impl Scene {
             hands: HandAnimation::default(),
             mining: None,
             drops: Vec::new(),
+            zoom: Zoom::default(),
+            fire_cooldown: 0.0,
+            bloom: 0.0,
+            rng: 0x9e37_79b9_7f4a_7c15,
+            effects: Effects::default(),
         }
     }
 
@@ -263,6 +350,7 @@ impl Scene {
             interpolation,
             aspect,
             self.hands.pose(),
+            self.zoom.factor(),
         )
     }
 
@@ -275,8 +363,23 @@ impl Scene {
     }
 
     pub fn look(&mut self, delta: Vec2, sensitivity: f32) {
-        self.player
-            .look(delta, sensitivity * (1.0 - 0.35 * self.hands.aim()));
+        self.player.look(
+            delta,
+            sensitivity * (1.0 - 0.35 * self.hands.aim()) / self.zoom.factor(),
+        );
+    }
+
+    pub fn toggle_zoom(&mut self) {
+        self.zoom.toggle();
+    }
+
+    pub fn zoom_active(&self) -> bool {
+        self.zoom.active()
+    }
+
+    /// Wheel steps feed the zoom while it is active; hotbar scrolling is skipped then.
+    pub fn adjust_zoom(&mut self, steps: f32) -> bool {
+        self.zoom.adjust(steps)
     }
 
     pub fn toggle_admin(&mut self) -> bool {
@@ -317,28 +420,170 @@ impl Scene {
     }
 
     pub fn drop_mesh(&self) -> Mesh {
-        use crate::voxel::Material;
-
         let mut mesh = Mesh::default();
         for drop in &self.drops {
-            let material = match drop.stack.item {
-                Item::Block(block) => match block {
-                    Block::Grass => Material::GrassTop,
-                    Block::Dirt => Material::Dirt,
-                    Block::Stone => Material::Stone,
-                    Block::Wood => Material::WoodEnd,
-                    Block::Leaves => Material::Leaves,
-                    Block::Gravel => Material::Gravel,
-                    Block::Air => continue,
-                },
-                Item::Pickaxe(_) | Item::Rifle => Material::Iron,
+            if drop.stack.item == Item::Block(Block::Air) || drop.stack.item.is_rifle() {
+                continue;
+            }
+            let source = drop.stack.item.cached_mesh();
+            let Some((min, max)) = source.bounds() else {
+                continue;
             };
-            let radius = 0.16;
-            let bob = (drop.age * 3.0).sin() * 0.04;
-            let center = drop.position + Vec3::Y * bob;
-            mesh.add_box(center - Vec3::splat(radius), center + Vec3::splat(radius), material);
+            let local_center = (min + max) * 0.5;
+            let size = (max - min).max_element();
+            if size <= 0.0 {
+                continue;
+            }
+            let scale = DROP_VISUAL_SIZE / size;
+            let bob = (drop.age * 3.0).sin() * 0.03;
+            let position = drop.position + Vec3::Y * (DROP_VISUAL_SIZE * 0.5 + bob);
+            let rotation = Quat::from_rotation_y(drop.age * 1.4)
+                * Quat::from_rotation_z((drop.age * 1.7).sin() * 0.18);
+            let transform = Mat4::from_translation(position)
+                * Mat4::from_quat(rotation)
+                * Mat4::from_scale(Vec3::splat(scale))
+                * Mat4::from_translation(-local_center);
+            mesh.append_transformed(source, transform);
         }
         mesh
+    }
+
+    /// Bakes every dropped A-545 into world-space vertices so it keeps its own textures.
+    pub fn weapon_drop_mesh(&self) -> (Vec<WeaponVertex>, Vec<u32>) {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let model = rifle_model();
+        let Some(first) = model.vertices.first() else {
+            return (vertices, indices);
+        };
+
+        let mut min = Vec3::from_array(first.position);
+        let mut max = min;
+        for vertex in &model.vertices[1..] {
+            let position = Vec3::from_array(vertex.position);
+            min = min.min(position);
+            max = max.max(position);
+        }
+        let local_center = (min + max) * 0.5;
+        let size = (max - min).max_element();
+        if size <= 0.0 {
+            return (vertices, indices);
+        }
+        let scale = DROP_RIFLE_SIZE / size;
+
+        for drop in &self.drops {
+            if !drop.stack.item.is_rifle() {
+                continue;
+            }
+            let bob = (drop.age * 3.0).sin() * 0.03;
+            let position = drop.position + Vec3::Y * (DROP_RIFLE_SIZE * 0.5 + bob);
+            let rotation = Quat::from_rotation_y(drop.age * 1.4)
+                * Quat::from_rotation_z((drop.age * 1.7).sin() * 0.18);
+            let transform = Mat4::from_translation(position)
+                * Mat4::from_quat(rotation)
+                * Mat4::from_scale(Vec3::splat(scale))
+                * Mat4::from_translation(-local_center);
+            let normal_transform = transform.inverse().transpose();
+            let offset = vertices.len() as u32;
+
+            for vertex in &model.vertices {
+                vertices.push(WeaponVertex {
+                    position: transform
+                        .transform_point3(Vec3::from_array(vertex.position))
+                        .to_array(),
+                    normal: normal_transform
+                        .transform_vector3(Vec3::from_array(vertex.normal))
+                        .normalize()
+                        .to_array(),
+                    uv: vertex.uv,
+                });
+            }
+            indices.extend(model.indices.iter().map(|&index| index + offset));
+        }
+        (vertices, indices)
+    }
+
+    /// True when the item's small AABB overlaps any solid voxel.
+    fn drop_collides(world: &VoxelWorld, position: Vec3) -> bool {
+        let epsilon = DROP_COLLISION_EPSILON;
+        let min = Vec3::new(
+            position.x - DROP_RADIUS + epsilon,
+            position.y + epsilon,
+            position.z - DROP_RADIUS + epsilon,
+        );
+        let max = Vec3::new(
+            position.x + DROP_RADIUS - epsilon,
+            position.y + DROP_HEIGHT - epsilon,
+            position.z + DROP_RADIUS - epsilon,
+        );
+        let from = min.floor().as_ivec3();
+        let to = max.floor().as_ivec3();
+        for y in from.y..=to.y {
+            for z in from.z..=to.z {
+                for x in from.x..=to.x {
+                    if world.is_solid(ivec3(x, y, z)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Moves one axis as far as possible without entering a solid voxel.
+    fn move_drop_axis(world: &VoxelWorld, drop: &mut DroppedItem, axis: Vec3, distance: f32) {
+        if distance == 0.0 {
+            return;
+        }
+        let candidate = drop.position + axis * distance;
+        if !Self::drop_collides(world, candidate) {
+            drop.position = candidate;
+            return;
+        }
+
+        let mut safe = 0.0;
+        let mut blocked = 1.0;
+        for _ in 0..8 {
+            let middle = (safe + blocked) * 0.5;
+            if Self::drop_collides(world, drop.position + axis * (distance * middle)) {
+                blocked = middle;
+            } else {
+                safe = middle;
+            }
+        }
+        drop.position += axis * (distance * safe);
+
+        if axis == Vec3::X {
+            drop.velocity.x = 0.0;
+        } else if axis == Vec3::Z {
+            drop.velocity.z = 0.0;
+        } else {
+            if distance < 0.0 {
+                drop.velocity.x *= 0.7;
+                drop.velocity.z *= 0.7;
+            }
+            drop.velocity.y = 0.0;
+        }
+    }
+
+    fn move_drop(world: &VoxelWorld, drop: &mut DroppedItem, dt: f32) {
+        // Recover if a block was placed on top of a resting item.
+        for _ in 0..8 {
+            if !Self::drop_collides(world, drop.position) {
+                break;
+            }
+            drop.position.y += 0.02;
+        }
+
+        drop.velocity.y -= DROP_GRAVITY * dt;
+        let displacement = drop.velocity * dt;
+        let steps = ((displacement.length() / DROP_MAX_STEP).ceil() as usize).max(1);
+        let step = dt / steps as f32;
+        for _ in 0..steps {
+            Self::move_drop_axis(world, drop, Vec3::X, drop.velocity.x * step);
+            Self::move_drop_axis(world, drop, Vec3::Z, drop.velocity.z * step);
+            Self::move_drop_axis(world, drop, Vec3::Y, drop.velocity.y * step);
+        }
     }
 
     fn step_drops(&mut self, dt: f32) {
@@ -346,16 +591,8 @@ impl Scene {
         let mut collected = Vec::new();
         for (index, drop) in self.drops.iter_mut().enumerate() {
             drop.age += dt;
-            drop.velocity.y -= DROP_GRAVITY * dt;
-            let next = drop.position + drop.velocity * dt;
-            let cell = next.floor().as_ivec3();
-            if self.world.is_solid(cell) {
-                drop.velocity = Vec3::ZERO;
-                drop.position = cell.as_vec3() + Vec3::Y;
-            } else {
-                drop.position = next;
-            }
-            if drop.age > 0.2
+            Self::move_drop(&self.world, drop, dt);
+            if drop.age >= DROP_PICKUP_DELAY
                 && drop.position.distance(feet + Vec3::Y * 0.9) <= DROP_PICKUP_DISTANCE
             {
                 let count = self.items.collect_stack(drop.stack);
@@ -380,6 +617,84 @@ impl Scene {
         self.mining.as_ref().map_or(0.0, |mining| mining.progress)
     }
 
+    pub fn effects(&self) -> &Effects {
+        &self.effects
+    }
+
+    fn random(&mut self) -> f32 {
+        let mut state = self.rng;
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        self.rng = state;
+        state as f32 / u64::MAX as f32
+    }
+
+    fn fire_rifle(&mut self, first_person: bool) -> Option<BlockHit> {
+        if self.fire_cooldown > 0.0 {
+            return None;
+        }
+        self.fire_cooldown = RIFLE_INTERVAL;
+        let aim = self.hands.aim();
+        self.hands.fire(1.0);
+
+        let camera = self.player.aim_camera(1.0);
+        let perspective = if first_person {
+            Perspective::FirstPerson
+        } else {
+            Perspective::Behind
+        };
+        let view = self.player.view(
+            &self.world,
+            perspective,
+            1.0,
+            1.0,
+            self.hands.pose().with_item(Some(Item::Rifle)),
+            self.zoom.factor(),
+        );
+        let (forward, right, up) = camera.basis();
+        let base_spread = if aim > 0.5 {
+            RIFLE_AIM_SPREAD
+        } else {
+            RIFLE_HIP_SPREAD
+        };
+        let spread = base_spread + self.bloom;
+        self.bloom = (self.bloom + RIFLE_BLOOM_PER_SHOT).min(RIFLE_BLOOM_MAX);
+        let angle = self.random() * std::f32::consts::TAU;
+        let radius = self.random().sqrt() * spread;
+        let direction =
+            (forward + (right * angle.cos() + up * angle.sin()) * radius).normalize();
+        let origin = view.weapon_transform.transform_point3(RIFLE_MUZZLE);
+        self.player.kick(RIFLE_RECOIL * (1.0 - 0.25 * aim));
+
+        let hit = self.world.raycast(origin, direction, RIFLE_REACH);
+        let end = hit.map_or_else(
+            || origin + direction * RIFLE_REACH,
+            |hit| origin + direction * hit.distance,
+        );
+        self.effects.tracers.push(Tracer {
+            start: origin,
+            end,
+            age: 0.0,
+            life: 0.09,
+        });
+        for _ in 0..5 {
+            let drift = self.random();
+            let sideways = (self.random() - 0.5) * 0.55;
+            let rise = 0.18 + self.random() * 0.45;
+            let life = 0.35 + self.random() * 0.30;
+            let size = 0.035 + self.random() * 0.025;
+            self.effects.smoke.push(Smoke {
+                position: origin + right * ((drift - 0.5) * 0.035),
+                velocity: forward * (0.7 + drift * 0.5) + right * sideways + up * rise,
+                age: 0.0,
+                life,
+                size,
+            });
+        }
+        hit
+    }
+
     pub fn interact(
         &mut self,
         target: Option<BlockHit>,
@@ -389,12 +704,21 @@ impl Scene {
         let held = self.items.hotbar(controls.slot).map(|stack| stack.item);
         self.hands
             .step(held, controls.aim_held, elapsed);
+        let mut result = EditResult::default();
+        if held.is_some_and(Item::is_rifle) {
+            self.stop_mining();
+            if (controls.attack_held || controls.attack_pressed)
+                && let Some(hit) = self.fire_rifle(controls.first_person)
+            {
+                result.impact = Some(hit.block);
+            }
+            return result;
+        }
         let attack = (controls.attack_pressed || controls.attack_held) && self.hands.ready();
         if attack {
             self.hands.strike(1.0);
         }
 
-        let mut result = EditResult::default();
         if !controls.attack_held
             || controls.attack_pressed
             || self
@@ -490,6 +814,10 @@ impl Scene {
     }
 
     pub fn step(&mut self, movement: Movement, dt: f32) -> Option<PlayerEvent> {
+        self.zoom.step(dt);
+        self.fire_cooldown = (self.fire_cooldown - dt).max(0.0);
+        self.bloom = (self.bloom - RIFLE_BLOOM_MAX * dt).max(0.0);
+        self.effects.step(dt);
         self.step_drops(dt);
         let before = self.vitals();
         if before.is_dead() {
@@ -631,6 +959,37 @@ mod tests {
     use crate::player::{MAX_HEALTH, MAX_HUNGER};
 
     #[test]
+    fn zoom_is_smooth_limited_and_ignores_the_wheel_when_inactive() {
+        fn fov(scene: &Scene) -> f32 {
+            scene.player_view(Perspective::default(), 1.0, 1.6).fov_y
+        }
+
+        let mut scene = block_test_scene();
+        let base = fov(&scene);
+        assert!(!scene.zoom_active());
+        assert!(!scene.adjust_zoom(1.0));
+
+        scene.toggle_zoom();
+        assert!(scene.zoom_active());
+        assert!(scene.adjust_zoom(1.0));
+        assert!(scene.adjust_zoom(100.0));
+        assert!(!scene.adjust_zoom(100.0));
+        for _ in 0..120 {
+            scene.zoom.step(1.0 / 120.0);
+        }
+        let zoomed = fov(&scene);
+        assert!(zoomed < base, "{zoomed} {base}");
+        assert!(zoomed > 0.0);
+
+        scene.toggle_zoom();
+        assert!(!scene.adjust_zoom(1.0));
+        for _ in 0..240 {
+            scene.zoom.step(1.0 / 120.0);
+        }
+        assert!((fov(&scene) - base).abs() < 0.001);
+    }
+
+    #[test]
     fn walking_backwards_from_spawn_reaches_lethal_platform_and_can_respawn() {
         let dt = 1.0 / 120.0;
         let mut scene = Scene::demo();
@@ -683,6 +1042,57 @@ mod tests {
         Scene::new(world, Player::new(vec3(2.5, 1.0, 4.5), 0.0, 0.0))
     }
 
+    fn rifle_test_scene() -> Scene {
+        let mut world = VoxelWorld::new(ivec3(20, 10, 20));
+        world.set(ivec3(10, 3, 5), Block::Stone);
+        let mut scene = Scene::new(world, Player::new(vec3(10.5, 2.0, 9.5), 0.0, 0.0));
+        scene.items.collect_item(Item::Rifle);
+        scene
+    }
+
+    #[test]
+    fn rifle_fires_raycast_tracers_with_recoil_smoke_and_spread() {
+        let mut scene = rifle_test_scene();
+        let fire = || BlockControls {
+            attack_pressed: true,
+            ..BlockControls::default()
+        };
+        let edit = scene.interact(None, fire(), 0.0);
+        assert_eq!(edit.impact, Some(Block::Stone));
+        assert_eq!(scene.effects().tracers.len(), 1);
+        assert_eq!(scene.effects().smoke.len(), 5);
+        let tracer = &scene.effects().tracers[0];
+        assert!(tracer.end.distance(tracer.start) < RIFLE_REACH);
+
+        // The cooldown prevents a second bullet in the same frame.
+        scene.interact(None, fire(), 0.0);
+        assert_eq!(scene.effects().tracers.len(), 1);
+
+        scene.step(Movement::default(), 1.0 / 120.0);
+        assert!(
+            scene.player.aim_camera(1.0).pitch > 0.0,
+            "the shot must kick the view up"
+        );
+
+        let mut directions = Vec::new();
+        for _ in 0..8 {
+            scene.fire_cooldown = 0.0;
+            scene.interact(None, fire(), 0.0);
+            let tracer = scene.effects().tracers.last().unwrap();
+            directions.push((tracer.end - tracer.start).normalize());
+        }
+        assert!(
+            directions
+                .windows(2)
+                .any(|pair| pair[0].distance(pair[1]) > 1e-5),
+            "successive bullets must not share one identical ray"
+        );
+
+        scene.step(Movement::default(), 0.1);
+        assert!(scene.effects().tracers.is_empty(), "tracers must expire");
+        assert!(!scene.effects().smoke.is_empty(), "smoke lasts longer");
+    }
+
     #[test]
     fn survival_mining_requires_a_continuous_hold_and_placement_consumes_a_block() {
         let mut scene = block_test_scene();
@@ -712,7 +1122,7 @@ mod tests {
         );
         assert!(scene.items.hotbar(0).is_none());
 
-        scene.drops[0].age = 0.3;
+        scene.drops[0].age = DROP_PICKUP_DELAY;
         let drop = scene.drops[0];
         scene.player = Player::new(drop.position - Vec3::Y * 0.9, 0.0, 0.0);
         scene.step(Movement::default(), dt);
@@ -772,8 +1182,109 @@ mod tests {
 
         scene.items.collect_item(Item::Pickaxe(Pickaxe::Wood));
         let broken_at = (0..=80).find(|_| scene.interact(target, attack(), dt).changed);
-        assert!(broken_at.is_some_and(|step| (47..=49).contains(&step)));
+        assert!(broken_at.is_some_and(|step| (25..=27).contains(&step)));
         assert_eq!(scene.drops[0].stack.item, Item::Block(Block::Stone));
+    }
+
+    #[test]
+    fn dropped_items_cannot_be_picked_up_immediately() {
+        let mut scene = block_test_scene();
+        scene.items.collect_item(Item::Block(Block::Dirt));
+        scene.drop_hotbar(0, false);
+        scene.drops[0].velocity = Vec3::ZERO;
+        let position = scene.drops[0].position;
+        scene.player = Player::new(position - Vec3::Y * 0.9, 0.0, 0.0);
+
+        scene.step(Movement::default(), 0.1);
+        assert_eq!(scene.drops.len(), 1, "the thrower must not pick it up at once");
+
+        scene.drops[0].age = DROP_PICKUP_DELAY;
+        let position = scene.drops[0].position;
+        scene.player = Player::new(position - Vec3::Y * 0.9, 0.0, 0.0);
+        scene.step(Movement::default(), 0.1);
+        assert!(scene.drops.is_empty());
+        assert_eq!(
+            scene.items.hotbar(0).map(|stack| stack.item),
+            Some(Item::Block(Block::Dirt))
+        );
+    }
+
+    #[test]
+    fn dropped_items_use_their_own_models() {
+        let mut scene = block_test_scene();
+        scene.items.collect_item(Item::Pickaxe(Pickaxe::Wood));
+        scene.drop_hotbar(0, false);
+        let mesh = scene.drop_mesh();
+        let source = Item::Pickaxe(Pickaxe::Wood).cached_mesh();
+        assert_eq!(mesh.vertices.len(), source.vertices.len());
+        assert_eq!(mesh.indices.len(), source.indices.len());
+
+        let mut scene = block_test_scene();
+        scene.items.collect_item(Item::Rifle);
+        scene.drop_hotbar(0, false);
+        assert!(scene.drop_mesh().indices.is_empty());
+        let (vertices, indices) = scene.weapon_drop_mesh();
+        assert!(vertices.len() > 20_000);
+        assert_eq!(indices.len(), rifle_model().indices.len());
+    }
+
+    #[test]
+    fn dropped_items_are_smaller() {
+        let mut scene = block_test_scene();
+        scene.items.collect_item(Item::Block(Block::Stone));
+        scene.drop_hotbar(0, false);
+        let mesh = scene.drop_mesh();
+        let (min, max) = mesh.bounds().unwrap();
+        assert!((max - min).max_element() <= 0.37, "{min:?} {max:?}");
+    }
+
+    #[test]
+    fn dropped_rifle_is_twice_as_large() {
+        let mut scene = block_test_scene();
+        scene.items.collect_item(Item::Rifle);
+        scene.drop_hotbar(0, false);
+        let (vertices, _) = scene.weapon_drop_mesh();
+        let mut min = Vec3::from_array(vertices[0].position);
+        let mut max = min;
+        for vertex in &vertices[1..] {
+            let position = Vec3::from_array(vertex.position);
+            min = min.min(position);
+            max = max.max(position);
+        }
+        let size = (max - min).max_element();
+        assert!((size - DROP_RIFLE_SIZE).abs() < 0.01, "{size}");
+    }
+
+    #[test]
+    fn dropped_items_rest_on_solid_voxels() {
+        let mut world = VoxelWorld::new(IVec3::splat(6));
+        for x in 0..6 {
+            for z in 0..6 {
+                world.set(ivec3(x, 0, z), Block::Stone);
+            }
+        }
+        let mut scene = Scene::new(world, Player::new(vec3(0.5, 5.0, 0.5), 0.0, 0.0));
+        scene.drops.push(DroppedItem {
+            position: vec3(2.5, 4.0, 2.5),
+            velocity: Vec3::Y * -80.0,
+            stack: Stack {
+                item: Item::Block(Block::Dirt),
+                count: 1,
+            },
+            age: 0.0,
+        });
+
+        let dt = 1.0 / 120.0;
+        for _ in 0..300 {
+            scene.step(Movement::default(), dt);
+        }
+        assert_eq!(scene.drops.len(), 1);
+        assert!(
+            (scene.drops[0].position.y - 1.0).abs() < 0.01,
+            "{:?}",
+            scene.drops[0].position
+        );
+        assert_eq!(scene.drops[0].velocity.y, 0.0);
     }
 
     #[test]
@@ -790,15 +1301,17 @@ mod tests {
     }
 
     #[test]
-    fn pickaxes_break_stone_in_twenty_percent_less_time() {
-        use crate::item::Pickaxe;
-
+    fn pickaxes_break_stone_faster_by_tier() {
         let dt = 0.125;
         let attack = || BlockControls {
             attack_held: true,
             ..BlockControls::default()
         };
-        for pickaxe in Pickaxe::ALL {
+        for (pickaxe, expected_steps) in [
+            (Pickaxe::Wood, 26),
+            (Pickaxe::Stone, 21),
+            (Pickaxe::Iron, 15),
+        ] {
             let mut scene = block_test_scene();
             assert!(scene.items.collect_item(Item::Pickaxe(pickaxe)));
             let cell = scene.block_target(1.0).unwrap().cell;
@@ -807,7 +1320,7 @@ mod tests {
 
             let broken_at = (0..=80).find(|_| scene.interact(target, attack(), dt).changed);
             assert!(
-                broken_at.is_some_and(|step| (47..=49).contains(&step)),
+                broken_at.is_some_and(|step| (expected_steps - 1..=expected_steps + 1).contains(&step)),
                 "{pickaxe:?}: {broken_at:?}"
             );
         }

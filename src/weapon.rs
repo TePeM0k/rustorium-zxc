@@ -1,25 +1,19 @@
-//! A-545 weapon asset: a minimal glTF binary reader for the extracted game model.
+//! A-545 weapon asset: the OBJ model and its three textures from `models/`.
 //!
-//! The source GLB stores the weapon as several skinned meshes in their bind pose.
-//! The weapon is rigid in the player's hands, so the skin is intentionally ignored:
-//! vertices and indices are merged into one static mesh, while the two embedded
-//! PNG images become the diffuse and normal maps.
+//! `aek_545.obj` already contains triangles with positions, normals and UVs.
+//! Duplicate helper meshes (`folded_sight`, `fp_stencil`, `bullets`) are skipped
+//! because they either duplicate the deployed sight or belong to the old
+//! first-person rig. The three PNG maps are embedded and decoded once.
 
-use std::io::Cursor;
+use std::{collections::HashMap, io::Cursor};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use serde::Deserialize;
 
-pub const GLB: &[u8] = include_bytes!("../assets/weapons/a545.glb");
-
-const GLB_MAGIC: u32 = 0x4654_6C67;
-const CHUNK_JSON: u32 = 0x4E4F_534A;
-const CHUNK_BIN: u32 = 0x004E_4942;
-const COMPONENT_FLOAT: u32 = 5126;
-const COMPONENT_U8: u32 = 5121;
-const COMPONENT_U16: u32 = 5123;
-const COMPONENT_U32: u32 = 5125;
+pub const OBJ: &str = include_str!("../models/aek_545.obj");
+pub const DIFFUSE: &[u8] = include_bytes!("../models/textures/aek-a545_body_diff.png");
+pub const NORMAL: &[u8] = include_bytes!("../models/textures/aek-a545_body_nrm.png");
+pub const SPECULAR: &[u8] = include_bytes!("../models/textures/aek-a545_body_spek.png");
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,230 +33,131 @@ pub struct WeaponModel {
     pub vertices: Vec<WeaponVertex>,
     pub indices: Vec<u32>,
     pub diffuse: TextureImage,
+    #[allow(dead_code)] // Used by the renderer, not by the thumbnail preview example.
     pub normal: TextureImage,
+    #[allow(dead_code)]
+    pub specular: TextureImage,
 }
 
 /// Meshes from the source asset that would fight with the parts we keep.
-/// `folded_sight` duplicates the deployed rear sight at identical coordinates and
-/// `fp_stencil` is a four-vertex helper quad from the original first-person rig.
+/// `folded_sight` duplicates the deployed rear sight at identical coordinates,
+/// `fp_stencil` is a helper quad from the old first-person rig, and `bullets`
+/// are internal ammunition that should not float inside the weapon.
 const HIDDEN_PARTS: [&str; 3] = ["folded_sight", "fp_stencil", "bullets"];
 
 pub fn a545() -> Result<WeaponModel> {
-    WeaponModel::from_glb(GLB)
+    let (vertices, indices) = parse_obj(OBJ).context("parse A-545 OBJ")?;
+    ensure!(
+        !vertices.is_empty() && !indices.is_empty(),
+        "weapon is empty"
+    );
+    let mut normal = decode_png(NORMAL).context("decode A-545 normal map")?;
+    flip_normal_green(&mut normal);
+    Ok(WeaponModel {
+        vertices,
+        indices,
+        diffuse: decode_png(DIFFUSE).context("decode A-545 diffuse map")?,
+        normal,
+        specular: decode_png(SPECULAR).context("decode A-545 specular map")?,
+    })
 }
 
-impl WeaponModel {
-    fn from_glb(bytes: &[u8]) -> Result<Self> {
-        let (gltf, bin) = split_glb(bytes)?;
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
+fn parse_obj(source: &str) -> Result<(Vec<WeaponVertex>, Vec<u32>)> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut vertices: Vec<WeaponVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut cache: HashMap<(u32, u32, u32), u32> = HashMap::new();
+    let mut hidden = false;
 
-        for mesh in &gltf.meshes {
-            if HIDDEN_PARTS.contains(&mesh.name.as_str()) {
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("o ") {
+            hidden = HIDDEN_PARTS.contains(&name.trim());
+            continue;
+        }
+        if line.starts_with("g ") || line.starts_with("usemtl ") || line.starts_with("s ") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("v ") {
+            let values = parse_floats(rest, 3).context("parse OBJ position")?;
+            positions.push([values[0], values[1], values[2]]);
+        } else if let Some(rest) = line.strip_prefix("vt ") {
+            let values = parse_floats(rest, 2).context("parse OBJ UV")?;
+            uvs.push([values[0], values[1]]);
+        } else if let Some(rest) = line.strip_prefix("vn ") {
+            let values = parse_floats(rest, 3).context("parse OBJ normal")?;
+            normals.push([values[0], values[1], values[2]]);
+        } else if let Some(rest) = line.strip_prefix("f ") {
+            if hidden {
                 continue;
             }
-            for primitive in &mesh.primitives {
-                ensure!(
-                    primitive.mode == 4,
-                    "weapon primitive mode {} is not triangles",
-                    primitive.mode
+            let mut corners = Vec::new();
+            for token in rest.split_whitespace() {
+                let mut parts = token.split('/');
+                let position = parts.next().context("OBJ face is missing a position")?;
+                let uv = parts.next().context("OBJ face is missing a UV")?;
+                let normal = parts.next().context("OBJ face is missing a normal")?;
+                let key = (
+                    obj_index(position, positions.len())?,
+                    obj_index(uv, uvs.len())?,
+                    obj_index(normal, normals.len())?,
                 );
-                let positions = read_f32(&gltf, bin, primitive.attributes.position, 3)
-                    .context("read weapon positions")?;
-                let normals = read_f32(&gltf, bin, primitive.attributes.normal, 3)
-                    .context("read weapon normals")?;
-                let uvs = read_f32(&gltf, bin, primitive.attributes.uv, 2)
-                    .context("read weapon texture coordinates")?;
-                let count = positions.len() / 3;
-                ensure!(
-                    normals.len() / 3 == count && uvs.len() / 2 == count,
-                    "weapon attribute counts do not match"
-                );
-                let base = vertices.len() as u32;
-                for index in 0..count {
-                    vertices.push(WeaponVertex {
-                        position: [
-                            positions[index * 3],
-                            positions[index * 3 + 1],
-                            positions[index * 3 + 2],
-                        ],
-                        normal: [
-                            normals[index * 3],
-                            normals[index * 3 + 1],
-                            normals[index * 3 + 2],
-                        ],
-                        uv: [uvs[index * 2], uvs[index * 2 + 1]],
-                    });
-                }
-                for index in read_indices(&gltf, bin, primitive.indices)
-                    .context("read weapon indices")?
-                {
-                    ensure!(
-                        u64::from(index) < u64::from(count as u32),
-                        "weapon index is outside the vertex buffer"
-                    );
-                    indices.push(base + index);
-                }
+                let index = *cache.entry(key).or_insert_with(|| {
+                    let uv = uvs[key.1 as usize];
+                    let vertex = WeaponVertex {
+                        position: positions[key.0 as usize],
+                        normal: normals[key.2 as usize],
+                        // OBJ uses bottom-left UV origin; WebGPU samples from the top-left.
+                        uv: [uv[0], 1.0 - uv[1]],
+                    };
+                    let index = vertices.len() as u32;
+                    vertices.push(vertex);
+                    index
+                });
+                corners.push(index);
+            }
+            ensure!(corners.len() >= 3, "OBJ face has fewer than three corners");
+            for index in 1..corners.len() - 1 {
+                indices.extend_from_slice(&[corners[0], corners[index], corners[index + 1]]);
             }
         }
-        ensure!(!vertices.is_empty() && !indices.is_empty(), "weapon is empty");
-
-        let diffuse = image_bytes(&gltf, bin, "diffuse", 0)?;
-        let normal = image_bytes(&gltf, bin, "normal", 1)?;
-        Ok(Self {
-            vertices,
-            indices,
-            diffuse: decode_png(diffuse).context("decode weapon diffuse map")?,
-            normal: decode_png(normal).context("decode weapon normal map")?,
-        })
     }
+    Ok((vertices, indices))
 }
 
-fn split_glb(bytes: &[u8]) -> Result<(Gltf, &[u8])> {
-    ensure!(bytes.len() >= 12, "weapon GLB is too short");
-    let magic = u32::from_le_bytes(bytes[0..4].try_into()?);
-    let version = u32::from_le_bytes(bytes[4..8].try_into()?);
-    let total = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
-    ensure!(magic == GLB_MAGIC, "weapon asset is not a GLB");
-    ensure!(version == 2, "unsupported weapon GLB version {version}");
-    ensure!(
-        total == bytes.len(),
-        "weapon GLB length does not match its header"
-    );
-
-    let mut offset = 12;
-    let mut json = None;
-    let mut bin = None;
-    while offset < total {
-        ensure!(
-            offset + 8 <= total,
-            "weapon GLB chunk header is out of bounds"
-        );
-        let length = u32::from_le_bytes(bytes[offset..offset + 4].try_into()?) as usize;
-        let kind = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into()?);
-        let start = offset + 8;
-        let end = start
-            .checked_add(length)
-            .filter(|&end| end <= total)
-            .context("weapon GLB chunk is out of bounds")?;
-        match kind {
-            CHUNK_JSON => json = Some(bytes[start..end].trim_ascii()),
-            CHUNK_BIN => bin = Some(&bytes[start..end]),
-            _ => {}
-        }
-        offset = end;
-    }
-    let json = json.context("weapon GLB has no JSON chunk")?;
-    let gltf = serde_json::from_slice(json).context("parse weapon GLB JSON")?;
-    Ok((gltf, bin.context("weapon GLB has no binary chunk")?))
-}
-
-fn read_f32(gltf: &Gltf, bin: &[u8], accessor: u32, components: usize) -> Result<Vec<f32>> {
-    let accessor = gltf
-        .accessors
-        .get(accessor as usize)
-        .context("missing weapon accessor")?;
-    ensure!(
-        accessor.component_type == COMPONENT_FLOAT,
-        "weapon attribute is not a float"
-    );
-    let (data, stride) = accessor_bytes(gltf, bin, accessor, components * 4)?;
-    let mut values = Vec::with_capacity(accessor.count as usize * components);
-    for index in 0..accessor.count as usize {
-        let start = index * stride;
-        for component in 0..components {
-            let offset = start + component * 4;
-            values.push(f32::from_le_bytes(
-                data[offset..offset + 4]
-                    .try_into()
-                    .context("truncated weapon attribute")?,
-            ));
-        }
-    }
-    Ok(values)
-}
-
-fn read_indices(gltf: &Gltf, bin: &[u8], accessor: u32) -> Result<Vec<u32>> {
-    let accessor = gltf
-        .accessors
-        .get(accessor as usize)
-        .context("missing weapon index accessor")?;
-    let size = match accessor.component_type {
-        COMPONENT_U8 => 1,
-        COMPONENT_U16 => 2,
-        COMPONENT_U32 => 4,
-        other => bail!("unsupported weapon index component type {other}"),
-    };
-    let (data, stride) = accessor_bytes(gltf, bin, accessor, size)?;
-    let mut values = Vec::with_capacity(accessor.count as usize);
-    for index in 0..accessor.count as usize {
-        let start = index * stride;
-        let value = match size {
-            1 => u32::from(data[start]),
-            2 => u32::from(u16::from_le_bytes(
-                data[start..start + 2]
-                    .try_into()
-                    .context("truncated weapon index")?,
-            )),
-            _ => u32::from_le_bytes(
-                data[start..start + 4]
-                    .try_into()
-                    .context("truncated weapon index")?,
-            ),
-        };
+fn parse_floats(text: &str, count: usize) -> Result<Vec<f32>> {
+    let mut values = Vec::with_capacity(count);
+    for token in text.split_whitespace().take(count) {
+        let value: f32 = token
+            .parse()
+            .with_context(|| format!("invalid OBJ number {token:?}"))?;
+        ensure!(value.is_finite(), "OBJ number is not finite: {token:?}");
         values.push(value);
     }
+    ensure!(values.len() == count, "OBJ attribute has too few values");
     Ok(values)
 }
 
-fn accessor_bytes<'a>(
-    gltf: &Gltf,
-    bin: &'a [u8],
-    accessor: &Accessor,
-    element_size: usize,
-) -> Result<(&'a [u8], usize)> {
-    let view = accessor
-        .buffer_view
-        .and_then(|index| gltf.buffer_views.get(index as usize))
-        .context("missing weapon buffer view")?;
-    ensure!(view.buffer == 0, "weapon uses an unexpected buffer");
-    let stride = view.byte_stride.unwrap_or(element_size as u32) as usize;
-    ensure!(stride >= element_size, "weapon buffer stride is too small");
-    let start = view.byte_offset.unwrap_or(0) as usize + accessor.byte_offset.unwrap_or(0) as usize;
-    let length = view.byte_length as usize;
-    ensure!(
-        start + length <= bin.len(),
-        "weapon buffer view is outside the binary chunk"
-    );
-    let needed = if accessor.count == 0 {
-        0
+fn obj_index(raw: &str, length: usize) -> Result<u32> {
+    ensure!(!raw.is_empty(), "OBJ face has an empty attribute index");
+    let value: i32 = raw
+        .parse()
+        .with_context(|| format!("invalid OBJ index {raw:?}"))?;
+    let resolved = if value < 0 {
+        length as i32 + value
     } else {
-        (accessor.count as usize - 1) * stride + element_size
+        value - 1
     };
-    ensure!(needed <= length, "weapon accessor is too large for its view");
-    Ok((&bin[start..start + length], stride))
-}
-
-fn image_bytes<'a>(gltf: &Gltf, bin: &'a [u8], name: &str, fallback: usize) -> Result<&'a [u8]> {
-    let index = gltf
-        .images
-        .iter()
-        .position(|image| image.name.as_deref() == Some(name))
-        .unwrap_or(fallback);
-    let view = gltf
-        .images
-        .get(index)
-        .and_then(|image| image.buffer_view)
-        .and_then(|index| gltf.buffer_views.get(index as usize))
-        .with_context(|| format!("missing weapon {name} image"))?;
-    ensure!(view.buffer == 0, "weapon image uses an unexpected buffer");
-    let start = view.byte_offset.unwrap_or(0) as usize;
-    let end = start + view.byte_length as usize;
     ensure!(
-        end <= bin.len(),
-        "weapon image is outside the binary chunk"
+        resolved >= 0 && (resolved as usize) < length,
+        "OBJ index is out of bounds: {raw:?}"
     );
-    Ok(&bin[start..end])
+    Ok(resolved as u32)
 }
 
 fn decode_png(bytes: &[u8]) -> Result<TextureImage> {
@@ -302,73 +197,12 @@ fn decode_png(bytes: &[u8]) -> Result<TextureImage> {
     })
 }
 
-#[derive(Deserialize)]
-struct Gltf {
-    #[serde(default)]
-    meshes: Vec<Mesh>,
-    accessors: Vec<Accessor>,
-    #[serde(rename = "bufferViews")]
-    buffer_views: Vec<BufferView>,
-    #[serde(default)]
-    images: Vec<Image>,
-}
-
-#[derive(Deserialize)]
-struct Mesh {
-    #[serde(default)]
-    name: String,
-    primitives: Vec<Primitive>,
-}
-
-#[derive(Deserialize)]
-struct Primitive {
-    attributes: Attributes,
-    indices: u32,
-    #[serde(default = "triangle_mode")]
-    mode: u32,
-}
-
-fn triangle_mode() -> u32 {
-    4
-}
-
-#[derive(Deserialize)]
-struct Attributes {
-    #[serde(rename = "POSITION")]
-    position: u32,
-    #[serde(rename = "NORMAL")]
-    normal: u32,
-    #[serde(rename = "TEXCOORD_0")]
-    uv: u32,
-}
-
-#[derive(Deserialize)]
-struct Accessor {
-    #[serde(rename = "bufferView")]
-    buffer_view: Option<u32>,
-    #[serde(default, rename = "byteOffset")]
-    byte_offset: Option<u32>,
-    #[serde(rename = "componentType")]
-    component_type: u32,
-    count: u32,
-}
-
-#[derive(Deserialize)]
-struct BufferView {
-    buffer: u32,
-    #[serde(default, rename = "byteOffset")]
-    byte_offset: Option<u32>,
-    #[serde(rename = "byteLength")]
-    byte_length: u32,
-    #[serde(default, rename = "byteStride")]
-    byte_stride: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct Image {
-    name: Option<String>,
-    #[serde(rename = "bufferView")]
-    buffer_view: Option<u32>,
+/// The PNG in `models/textures` uses the DirectX normal convention (green down),
+/// while the shader expects glTF/WebGPU normals (green up).
+fn flip_normal_green(image: &mut TextureImage) {
+    for pixel in image.pixels.chunks_exact_mut(4) {
+        pixel[1] = 255 - pixel[1];
+    }
 }
 
 #[cfg(test)]
@@ -376,16 +210,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a545_glb_merges_the_weapon_meshes_and_its_textures() {
+    fn a545_obj_uvs_are_flipped_for_wgpu_sampling() {
+        let first_v = OBJ
+            .lines()
+            .find_map(|line| line.strip_prefix("vt "))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap();
+        let model = a545().unwrap();
+        assert!((model.vertices[0].uv[1] - (1.0 - first_v)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a545_normal_map_is_converted_to_opengl_convention() {
+        let raw = decode_png(NORMAL).unwrap();
+        let model = a545().unwrap();
+        assert_eq!(raw.pixels.len(), model.normal.pixels.len());
+        assert_eq!(raw.pixels[1], 255 - model.normal.pixels[1]);
+        assert_eq!(raw.pixels[0], model.normal.pixels[0]);
+        assert_eq!(raw.pixels[2], model.normal.pixels[2]);
+    }
+
+    #[test]
+    fn a545_obj_loads_the_model_and_all_three_maps() {
         let model = a545().unwrap();
         assert!(model.vertices.len() > 20_000);
         assert!(model.indices.len() > 60_000);
-        assert_eq!(model.diffuse.width, 2048);
-        assert_eq!(model.diffuse.height, 2048);
-        assert_eq!(model.normal.width, 2048);
-        assert_eq!(model.normal.height, 2048);
+        for map in [&model.diffuse, &model.normal, &model.specular] {
+            assert_eq!(map.width, 2048);
+            assert_eq!(map.height, 2048);
+            assert_eq!(map.pixels.len(), 2048 * 2048 * 4);
+        }
         assert!(model.vertices.iter().all(|vertex| {
-            vertex.position.iter().chain(&vertex.normal).all(|v| v.is_finite())
+            vertex
+                .position
+                .iter()
+                .chain(&vertex.normal)
+                .all(|v| v.is_finite())
                 && vertex.uv.iter().all(|v| v.is_finite())
         }));
         assert_eq!(

@@ -1,9 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{item::Item, voxel::Block};
+use crate::item::Item;
 
 pub const SLOT_COUNT: usize = 9;
-pub const STACK_LIMIT: u8 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
@@ -44,7 +43,9 @@ impl Items {
             .chain(self.creative.iter())
             .flat_map(|storage| storage.hotbar.iter().chain(&storage.backpack))
             .flatten()
-            .all(|stack| stack.item.is_valid() && (1..=STACK_LIMIT).contains(&stack.count))
+            .all(|stack| {
+                stack.item.is_valid() && (1..=stack.item.stack_limit()).contains(&stack.count)
+            })
     }
 
     pub fn is_admin(&self) -> bool {
@@ -101,7 +102,7 @@ impl Items {
         if let Some(storage) = &mut self.creative {
             storage.hotbar[index] = Some(Stack {
                 item,
-                count: STACK_LIMIT,
+                count: item.stack_limit(),
             });
         }
     }
@@ -121,16 +122,13 @@ impl Items {
         })
     }
 
-    pub fn collect(&mut self, block: Block) -> bool {
-        self.collect_item(Item::Block(block))
-    }
-
     pub fn collect_item(&mut self, item: Item) -> bool {
         self.collect_stack(Stack { item, count: 1 }) == 1
     }
 
     /// Adds as much of a stack as fits, returning how many items were actually collected.
     pub fn collect_stack(&mut self, stack: Stack) -> u8 {
+        let limit = stack.item.stack_limit();
         let mut remaining = stack.count;
         let slots = self
             .survival
@@ -143,8 +141,8 @@ impl Items {
                 break;
             }
             match slot {
-                Some(existing) if existing.item == stack.item && existing.count < STACK_LIMIT => {
-                    let added = (STACK_LIMIT - existing.count).min(remaining);
+                Some(existing) if existing.item == stack.item && existing.count < limit => {
+                    let added = (limit - existing.count).min(remaining);
                     existing.count += added;
                     remaining -= added;
                 }
@@ -153,11 +151,12 @@ impl Items {
             }
         }
         if remaining > 0 && let Some(slot) = free {
+            let added = remaining.min(limit);
             *slot = Some(Stack {
                 item: stack.item,
-                count: remaining,
+                count: added,
             });
-            remaining = 0;
+            remaining -= added;
         }
         stack.count - remaining
     }
@@ -177,13 +176,14 @@ impl Items {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{item::Pickaxe, voxel::Block};
 
     #[test]
     fn creative_mode_changes_persist_after_returning_to_survival() {
         let mut items = Items::default();
-        assert!(items.collect(Block::Wood));
-        assert!(items.collect(Block::Wood));
-        assert!(items.collect(Block::Stone));
+        assert!(items.collect_item(Item::Block(Block::Wood)));
+        assert!(items.collect_item(Item::Block(Block::Wood)));
+        assert!(items.collect_item(Item::Block(Block::Stone)));
 
         let source = Slot::Hotbar(0);
         let backpack = Slot::Backpack(0);
@@ -198,7 +198,7 @@ mod tests {
             items.hotbar(2),
             Some(Stack {
                 item: Item::Block(Block::Leaves),
-                count: STACK_LIMIT,
+                count: Item::Block(Block::Leaves).stack_limit(),
             })
         );
 
@@ -210,7 +210,7 @@ mod tests {
             items.hotbar(2),
             Some(Stack {
                 item: Item::Block(Block::Leaves),
-                count: STACK_LIMIT,
+                count: Item::Block(Block::Leaves).stack_limit(),
             })
         );
     }
@@ -219,7 +219,7 @@ mod tests {
     fn take_hotbar_can_drop_one_item_or_the_whole_stack() {
         let mut items = Items::default();
         for _ in 0..3 {
-            assert!(items.collect(Block::Wood));
+            assert!(items.collect_item(Item::Block(Block::Wood)));
         }
         assert_eq!(items.hotbar(0).unwrap().count, 3);
 
@@ -233,11 +233,33 @@ mod tests {
     }
 
     #[test]
+    fn tools_do_not_stack_in_one_slot() {
+        let mut items = Items::default();
+        assert!(items.collect_item(Item::Pickaxe(Pickaxe::Wood)));
+        assert!(items.collect_item(Item::Pickaxe(Pickaxe::Wood)));
+        assert!(items.collect_item(Item::Rifle));
+        assert_eq!(items.hotbar(0), Some(Stack { item: Item::Pickaxe(Pickaxe::Wood), count: 1 }));
+        assert_eq!(items.hotbar(1), Some(Stack { item: Item::Pickaxe(Pickaxe::Wood), count: 1 }));
+        assert_eq!(items.hotbar(2), Some(Stack { item: Item::Rifle, count: 1 }));
+    }
+
+    #[test]
+    fn collect_stack_only_takes_what_fits() {
+        let mut items = Items::default();
+        let collected = items.collect_stack(Stack {
+            item: Item::Block(Block::Wood),
+            count: 70,
+        });
+        assert_eq!(collected, 64);
+        assert_eq!(items.hotbar(0).unwrap().count, 64);
+    }
+
+    #[test]
     fn moving_stacks_preserves_counts_and_swaps_occupied_slots() {
         let mut items = Items::default();
-        assert!(items.collect(Block::Wood));
-        assert!(items.collect(Block::Wood));
-        assert!(items.collect(Block::Stone));
+        assert!(items.collect_item(Item::Block(Block::Wood)));
+        assert!(items.collect_item(Item::Block(Block::Wood)));
+        assert!(items.collect_item(Item::Block(Block::Stone)));
 
         let hotbar = Slot::Hotbar(0);
         let backpack = Slot::Backpack(0);

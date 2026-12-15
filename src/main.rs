@@ -5,6 +5,7 @@ mod camera;
 mod character;
 mod chat;
 mod debug;
+mod effects;
 mod feedback;
 mod hud;
 mod input;

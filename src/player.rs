@@ -173,6 +173,7 @@ impl Player {
         interpolation: f32,
         aspect: f32,
         hands: HandPose,
+        zoom: f32,
     ) -> PlayerView {
         let feet = self.previous_feet.lerp(self.feet, interpolation);
         let pose = self.animation.sample(interpolation);
@@ -200,7 +201,7 @@ impl Player {
         );
         PlayerView {
             camera: orbit.unwrap_or(camera),
-            fov_y: FOV_Y * (1.0 - 0.43 * hands.aim()),
+            fov_y: FOV_Y * (1.0 - 0.43 * hands.aim()) / zoom.max(1.0),
             weapon_transform,
             held_item: hands.item,
             held_transform: hands.item_transform(&joints, first_person),
@@ -209,6 +210,10 @@ impl Player {
             first_person,
             vitals: self.vitals,
         }
+    }
+
+    pub fn kick(&mut self, strength: f32) {
+        self.animation.kick(strength);
     }
 
     pub fn aim_camera(&self, interpolation: f32) -> Camera {

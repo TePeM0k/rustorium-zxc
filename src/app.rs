@@ -272,17 +272,20 @@ impl Game {
                 return Ok(self.mouse_button(button, state));
             }
             WindowEvent::MouseWheel { delta, .. } if !self.scene.vitals().is_dead() => {
+                let steps = wheel_steps(delta, self.window.scale_factor());
                 match self.hud.screen {
                     Screen::Chat { .. } => {
-                        let y = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => y,
-                            MouseScrollDelta::PixelDelta(position) => position.y as f32 / 40.0,
-                        };
-                        self.hud.chat.scroll((y.signum() * y.abs().ceil()) as i32);
+                        self.hud
+                            .chat
+                            .scroll((steps.signum() * steps.abs().ceil()) as i32);
                         self.window.request_redraw();
                     }
                     Screen::Game | Screen::Inventory(_) if self.window.has_focus() => {
-                        if self.hud.scroll_hotbar(delta, self.window.scale_factor()) {
+                        if self.scene.zoom_active() {
+                            if self.scene.adjust_zoom(steps) {
+                                self.window.request_redraw();
+                            }
+                        } else if self.hud.scroll_hotbar(delta, self.window.scale_factor()) {
                             self.window.request_redraw();
                         }
                     }
@@ -784,6 +787,11 @@ impl Game {
                 }
                 Action::Perspective => {
                     self.perspective = self.perspective.next();
+                    self.window.request_redraw();
+                    return;
+                }
+                Action::Zoom => {
+                    self.scene.toggle_zoom();
                     self.window.request_redraw();
                     return;
                 }
@@ -1311,6 +1319,9 @@ impl Game {
         if self.world_running() {
             self.simulate(elapsed, now);
             self.renderer.update_drops(&self.scene.drop_mesh());
+            let (weapon_vertices, weapon_indices) = self.scene.weapon_drop_mesh();
+            self.renderer
+                .update_weapon_drops(&weapon_vertices, &weapon_indices);
         }
         let interpolation = if self.scene.vitals().is_dead() {
             1.0
@@ -1326,7 +1337,6 @@ impl Game {
                 let all = self.input.held_button(Button::Key(KeyCode::ControlLeft))
                     || self.input.held_button(Button::Key(KeyCode::ControlRight));
                 self.scene.drop_hotbar(self.hud.active_slot, all);
-                self.renderer.update_drops(&self.scene.drop_mesh());
             }
             let controls = BlockControls {
                 slot: self.hud.active_slot,
@@ -1339,6 +1349,7 @@ impl Game {
                         .items
                         .hotbar(self.hud.active_slot)
                         .is_some_and(|stack| stack.item.is_rifle()),
+                first_person: self.perspective == Perspective::FirstPerson,
             };
             let edit = self.scene.interact(target, controls, elapsed);
             if edit.changed {
@@ -1358,6 +1369,8 @@ impl Game {
             interpolation,
             self.renderer.aspect_ratio(),
         );
+        self.renderer
+            .update_effects(&self.scene.effects().vertices(player.camera.basis()));
         let debug_text = self.debug_hud.as_ref().map(|hud| {
             hud.text(
                 self.backend.name(),
@@ -1420,6 +1433,15 @@ impl Game {
                     break;
                 }
             }
+        }
+    }
+}
+
+fn wheel_steps(delta: MouseScrollDelta, scale_factor: f64) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y,
+        MouseScrollDelta::PixelDelta(position) => {
+            (position.to_logical::<f64>(scale_factor).y / 40.0) as f32
         }
     }
 }

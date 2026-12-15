@@ -1,8 +1,11 @@
 use std::f32::consts::{PI, TAU};
 
-use glam::{Mat4, Quat, Vec2, Vec3, vec2, vec3};
+use glam::{vec2, vec3, Mat4, Quat, Vec2, Vec3};
 
-use crate::{camera::Camera, item::Item};
+use crate::{
+    camera::{Camera, FOV_Y},
+    item::Item,
+};
 
 #[derive(Clone, Copy)]
 pub enum Joint {
@@ -40,22 +43,32 @@ pub const SHIN_LENGTH: f32 = 0.357;
 pub const SLEEVE_LENGTH: f32 = 0.265;
 pub const FOREARM_LENGTH: f32 = 0.300;
 const STRIKE_TIME: f32 = 0.29;
+const FIRE_TIME: f32 = 0.16;
 const RIFLE_RIGHT_GRIP: Vec3 = vec3(0.0, -0.085, 0.015);
 const RIFLE_LEFT_GRIP: Vec3 = vec3(0.0, -0.072, -0.278);
 const RIFLE_LEFT_GRIP_BODY: Vec3 = vec3(0.0, -0.072, -0.115);
+
+/// The centre of the rear aperture and the tip of the front post in `models/aek_545.obj`.
+const RIFLE_REAR_SIGHT: Vec3 = vec3(0.0, 0.0424, 0.0555);
+const RIFLE_FRONT_SIGHT: Vec3 = vec3(0.0, 0.0414, -0.4667);
+/// The sights sit exactly on the crosshair, without tilting the rifle.
+const RIFLE_SIGHT_OFFSET: f32 = 0.0;
 
 #[derive(Default)]
 pub struct HandAnimation {
     item: Option<Item>,
     lowered: f32,
     strike_remaining: f32,
+    fire_remaining: f32,
     strength: f32,
+    fire_strength: f32,
     aim: f32,
 }
 
 impl HandAnimation {
     pub fn step(&mut self, held: Option<Item>, aiming: bool, dt: f32) {
         self.strike_remaining = (self.strike_remaining - dt).max(0.0);
+        self.fire_remaining = (self.fire_remaining - dt).max(0.0);
         if self.item != held {
             self.lowered = (self.lowered + dt / 0.10).min(1.0);
             if self.lowered == 1.0 {
@@ -83,6 +96,12 @@ impl HandAnimation {
         self.strike_remaining = STRIKE_TIME;
     }
 
+    /// Kicks the weapon back and up for one short firing animation.
+    pub fn fire(&mut self, strength: f32) {
+        self.fire_strength = strength;
+        self.fire_remaining = FIRE_TIME;
+    }
+
     pub fn aim(&self) -> f32 {
         self.aim
     }
@@ -98,10 +117,17 @@ impl HandAnimation {
         } else {
             ease((1.0 - time) / 0.68)
         };
+        let fire_time = 1.0 - self.fire_remaining / FIRE_TIME;
+        let fire = if fire_time < 0.18 {
+            ease(fire_time / 0.18)
+        } else {
+            ease((1.0 - fire_time) / 0.82)
+        };
         HandPose {
             item: self.item,
             lowered: ease(self.lowered),
             extension: extension * self.strength,
+            fire: fire * self.fire_strength,
             aim: ease(self.aim),
         }
     }
@@ -112,21 +138,89 @@ pub struct HandPose {
     pub item: Option<Item>,
     lowered: f32,
     extension: f32,
+    fire: f32,
     aim: f32,
 }
+
+/// Held pickaxe orientation, relative to the right forearm.
+///
+/// The forearm's local +Y runs toward the elbow, so a plain model rotation drives the pick
+/// head into the palm. These angles were solved from the actual idle forearm orientation in
+/// each view so the shaft stands vertical and a pick tip points straight forward:
+/// model +Y -> world up, model +X -> world forward (-Z).
+///
+/// First person builds the arm from the camera (`Pose::hands`); third person builds it from
+/// the body (`Pose::body`), so each needs its own solution.
+pub const PICKAXE_PITCH: f32 = -0.2819;
+pub const PICKAXE_YAW: f32 = 2.0105;
+pub const PICKAXE_ROLL: f32 = -2.0102;
+pub const PICKAXE_BODY_PITCH: f32 = 0.0825;
+pub const PICKAXE_BODY_YAW: f32 = 1.5142;
+pub const PICKAXE_BODY_ROLL: f32 = -1.1423;
+/// Height along the model's handle (0 = butt, 1 = head) where the hand grips. Kept low so
+/// the fist lands on the shaft with the head far clear of it.
+pub const PICKAXE_GRIP_Y: f32 = 0.16;
+/// Held pickaxe scale: the model is 1.29 units tall, so this gives a ~28 cm tool.
+const PICKAXE_SIZE_FIRST_PERSON: f32 = 0.22;
+const PICKAXE_SIZE_THIRD_PERSON: f32 = 0.23;
 
 impl HandPose {
     pub fn aim(self) -> f32 {
         self.aim
     }
 
+    /// Uses a specific held item even while the hand swap animation is still running.
+    pub fn with_item(mut self, item: Option<Item>) -> Self {
+        self.item = item;
+        self
+    }
+
     pub fn item_transform(self, joints: &JointTransforms, first_person: bool) -> Mat4 {
         let size = if first_person { 0.24 } else { 0.25 };
+        let base = joints[Joint::RightForearm as usize]
+            * Mat4::from_translation(vec3(-0.025, -0.33, -0.035));
+        if matches!(self.item, Some(Item::Pickaxe(_))) {
+            Self::pickaxe_transform(joints, first_person, PICKAXE_GRIP_Y)
+        } else {
+            base * rotation(0.16, 0.50, 0.19)
+                * Mat4::from_scale(Vec3::splat(size))
+                * Mat4::from_translation(Vec3::splat(-0.5))
+        }
+    }
+
+    /// Where the held pickaxe sits relative to the right forearm, using the angles tuned for
+    /// the current perspective: shaft vertical, pick tip forward.
+    ///
+    /// `grip_y` is the height along the model's handle (0 = butt, 1 = head) that the hand
+    /// closes around, so the grip point always lands on the fist and the head stays clear of it.
+    pub fn pickaxe_transform(joints: &JointTransforms, first_person: bool, grip_y: f32) -> Mat4 {
+        let (pitch, yaw, roll) = if first_person {
+            (PICKAXE_PITCH, PICKAXE_YAW, PICKAXE_ROLL)
+        } else {
+            (PICKAXE_BODY_PITCH, PICKAXE_BODY_YAW, PICKAXE_BODY_ROLL)
+        };
+        Self::pickaxe_pose(joints, first_person, pitch, yaw, roll, grip_y)
+    }
+
+    /// Raw pickaxe placement with explicit angles, used by the preview tool to try variants.
+    pub fn pickaxe_pose(
+        joints: &JointTransforms,
+        first_person: bool,
+        pitch: f32,
+        yaw: f32,
+        roll: f32,
+        grip_y: f32,
+    ) -> Mat4 {
+        let size = if first_person {
+            PICKAXE_SIZE_FIRST_PERSON
+        } else {
+            PICKAXE_SIZE_THIRD_PERSON
+        };
         joints[Joint::RightForearm as usize]
-            * Mat4::from_translation(vec3(-0.025, -0.33, -0.035))
-            * rotation(0.16, 0.50, 0.19)
+            * Mat4::from_translation(vec3(-0.025, -0.26, -0.035))
+            * rotation(pitch, yaw, roll)
             * Mat4::from_scale(Vec3::splat(size))
-            * Mat4::from_translation(Vec3::splat(-0.5))
+            * Mat4::from_translation(vec3(-0.5, -grip_y, -0.5))
     }
 }
 
@@ -151,6 +245,7 @@ pub struct Animation {
     last_aim: Vec2,
     last_velocity: Vec3,
     landing_velocity: f32,
+    recoil_velocity: f32,
 }
 
 impl Animation {
@@ -165,7 +260,13 @@ impl Animation {
             last_aim: aim,
             last_velocity: Vec3::ZERO,
             landing_velocity: 0.0,
+            recoil_velocity: 0.0,
         }
+    }
+
+    /// Adds a upward pitch impulse to the camera and weapon.
+    pub fn kick(&mut self, strength: f32) {
+        self.recoil_velocity += strength;
     }
 
     pub fn reappear(&mut self) {
@@ -224,6 +325,12 @@ impl Animation {
         pose.landing = (pose.landing + change) * decay;
         self.landing_velocity = (self.landing_velocity - 18.0 * change) * decay;
 
+        // Recoil is another damped spring, much faster than the landing one.
+        let recoil_decay = (-15.0 * dt).exp();
+        let recoil_change = (self.recoil_velocity + 15.0 * pose.recoil) * dt;
+        pose.recoil = (pose.recoil + recoil_change) * recoil_decay;
+        self.recoil_velocity = (self.recoil_velocity - 15.0 * recoil_change) * recoil_decay;
+
         // The two feet begin their contact phases half a cycle apart.
         (pose.gait < 0.5) != (self.previous.gait < 0.5)
     }
@@ -242,6 +349,7 @@ impl Animation {
             flight: mix(a.flight, b.flight, t),
             vertical: mix(a.vertical, b.vertical, t),
             landing: mix(a.landing, b.landing, t).min(1.0),
+            recoil: mix(a.recoil, b.recoil, t),
             reappear: mix(a.reappear, b.reappear, t),
             direction: a.direction.lerp(b.direction, t),
             lean: a.lean.lerp(b.lean, t),
@@ -261,6 +369,7 @@ pub struct Pose {
     flight: f32,
     vertical: f32,
     landing: f32,
+    recoil: f32,
     reappear: f32,
     direction: Vec2,
     lean: Vec2,
@@ -283,9 +392,10 @@ impl Pose {
             -footfall * 0.003 * self.stride - self.lean.y * 0.012 - self.landing * 0.032
                 + self.vertical * 0.012;
         Camera {
-            eye: eye + right * lateral + Vec3::Y * height - forward * (self.lean.y * 0.010),
+            eye: eye + right * lateral + Vec3::Y * (height + self.recoil * 0.018)
+                - forward * (self.lean.y * 0.010),
             yaw,
-            pitch: (pitch + pitch_offset).clamp(-1.56, 1.56),
+            pitch: (pitch + pitch_offset + self.recoil).clamp(-1.56, 1.56),
             roll: cycle.sin() * 0.008 * self.stride
                 - self.lean.x * 0.018
                 - self.direction.x * (0.010 + 0.024 * self.flight),
@@ -334,6 +444,7 @@ impl Pose {
             &self,
             hands.aim,
             hands.lowered,
+            hands.fire,
             false,
             -aim_yaw,
             pitch,
@@ -398,8 +509,7 @@ impl Pose {
                     RIFLE_LEFT_GRIP_BODY
                 });
                 let shoulder = vec3(side * 0.200, 0.430, -0.050);
-                let (elbow, hand) =
-                    solve_arm(shoulder, target, vec3(side * 0.62, -1.0, 0.16));
+                let (elbow, hand) = solve_arm(shoulder, target, vec3(side * 0.62, -1.0, 0.16));
                 joints[sleeve] = chest * limb(shoulder, elbow - shoulder);
                 joints[forearm] = chest * limb(elbow, hand - elbow);
                 continue;
@@ -466,7 +576,7 @@ impl Pose {
         let rise = self.vertical.max(0.0);
         let fall = (-self.vertical).max(0.0);
         let rifle = hands.item.is_some_and(Item::is_rifle);
-        let weapon = rifle_pose(&self, hands.aim, hands.lowered, true, 0.0, 0.0);
+        let weapon = rifle_pose(&self, hands.aim, hands.lowered, hands.fire, true, 0.0, 0.0);
         for (index, side) in [-1.0, 1.0].into_iter().enumerate() {
             let [sleeve, forearm] = Joint::ARMS[index].map(|joint| joint as usize);
             if rifle {
@@ -480,8 +590,7 @@ impl Pose {
                     -0.405 + breath * 0.004 - self.landing * 0.022 - hands.lowered * 0.16,
                     -0.175,
                 );
-                let (elbow, hand) =
-                    solve_arm(shoulder, target, vec3(side * 0.62, -1.0, 0.12));
+                let (elbow, hand) = solve_arm(shoulder, target, vec3(side * 0.62, -1.0, 0.12));
                 joints[sleeve] = camera_space * limb(shoulder, elbow - shoulder);
                 joints[forearm] = camera_space * limb(elbow, hand - elbow);
                 continue;
@@ -546,13 +655,14 @@ impl Pose {
                 up.extend(0.0),
                 (-forward).extend(0.0),
                 camera.eye.extend(1.0),
-            ) * rifle_pose(&self, hands.aim, hands.lowered, true, 0.0, 0.0)
+            ) * rifle_pose(&self, hands.aim, hands.lowered, hands.fire, true, 0.0, 0.0)
         } else {
             joints[Joint::Chest as usize]
                 * rifle_pose(
                     &self,
                     hands.aim,
                     hands.lowered,
+                    hands.fire,
                     false,
                     -angle_between(self.body_yaw, yaw),
                     pitch,
@@ -593,47 +703,66 @@ fn solve_arm(shoulder: Vec3, target: Vec3, pole: Vec3) -> (Vec3, Vec3) {
     )
 }
 
+/// Pose whose rear aperture and front post both project onto the crosshair.
+fn aimed_sight_pose(fov_y: f32) -> (f32, Vec3) {
+    // A point at `RIFLE_SIGHT_OFFSET` NDC sits at `y = k * -z` in camera space.
+    let k = RIFLE_SIGHT_OFFSET * (fov_y * 0.5).tan();
+    let dy = RIFLE_FRONT_SIGHT.y - RIFLE_REAR_SIGHT.y;
+    let dz = RIFLE_FRONT_SIGHT.z - RIFLE_REAR_SIGHT.z;
+    let pitch = ((dy + k * dz) / (dz - k * dy)).atan();
+    let (sin, cos) = pitch.sin_cos();
+    let z = -0.300;
+    let rear = RIFLE_REAR_SIGHT;
+    let offset = -(rear.y * (cos + k * sin) + rear.z * (-sin + k * cos));
+    (pitch, vec3(0.0, offset - k * z, z))
+}
+
 fn rifle_pose(
     pose: &Pose,
     aim: f32,
     lowered: f32,
+    fire: f32,
     first_person: bool,
     yaw: f32,
     pitch: f32,
 ) -> Mat4 {
     let cycle = pose.gait * TAU;
     let breath = (pose.breath * TAU).sin() * (1.0 - pose.stride);
-    let sway = 1.0 - 0.82 * aim;
+    // Sway disappears completely at full aim so the sights stay on the crosshair.
+    let sway = 1.0 - aim;
+    let (aim_pitch, aim_position) = aimed_sight_pose(FOV_Y * (1.0 - 0.43 * aim));
     let (hip, sights) = if first_person {
-        (vec3(0.130, -0.185, -0.285), vec3(0.012, -0.075, -0.300))
+        (vec3(0.130, -0.185, -0.285), aim_position)
     } else {
         (vec3(0.080, 0.240, -0.340), vec3(0.060, 0.430, -0.440))
     };
     let mut position = hip.lerp(sights, aim);
     position.x += cycle.sin() * pose.stride * mix(0.006, 0.016, pose.run) * sway;
-    position.y += (-(2.0 * cycle).cos() * pose.stride * mix(0.004, 0.012, pose.run)
-        + breath * 0.0025)
-        * sway;
+    position.y +=
+        (-(2.0 * cycle).cos() * pose.stride * mix(0.004, 0.012, pose.run) + breath * 0.0025) * sway;
     position.y -= pose.landing * mix(0.028, 0.010, aim);
     position.x += pose.look_sway.x * 0.010 * sway;
     position.y += pose.look_sway.y * 0.008 * sway;
     position.y -= 0.34 * lowered;
     position.z += 0.08 * lowered;
+    let kick = pose.recoil + fire * 0.045;
+    position.z += kick * 0.16;
+    position.y += kick * 0.03;
     let sway_pitch = (pose.lean.y * 0.022 + cycle.sin() * 0.010 * pose.stride) * sway;
     let sway_yaw = (pose.look_sway.x * 0.22 + cycle.sin() * 0.012 * pose.stride) * sway;
     let sway_roll = (pose.look_sway.x * 0.30 + cycle.sin() * 0.016 * pose.stride) * sway;
-    let pitch = if first_person {
-        sway_pitch
+    let mut pitch = if first_person {
+        aim_pitch * aim + sway_pitch
     } else {
         pitch * 0.92 + sway_pitch
     };
+    pitch += kick * 0.55;
     let yaw = if first_person {
-        sway_yaw + 0.03 * aim
+        sway_yaw
     } else {
         yaw + sway_yaw
     };
-    let roll = sway_roll - 0.03 * (1.0 - aim) * f32::from(u8::from(first_person))
-        + 0.05 * aim * f32::from(u8::from(first_person));
+    let roll = sway_roll - 0.03 * (1.0 - aim) * f32::from(u8::from(first_person)) + fire * 0.012;
     Mat4::from_translation(position) * rotation(pitch, yaw, roll)
 }
 
@@ -658,4 +787,115 @@ fn angle_between(from: f32, to: f32) -> f32 {
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::Pickaxe;
+
+    /// The pickaxe stands upright in the hand with a pick tip aimed forward, in both views.
+    #[test]
+    fn pickaxe_stands_upright_with_a_tip_pointing_forward() {
+        let camera = Camera {
+            eye: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+        };
+        let hands = HandPose::default().with_item(Some(Item::Pickaxe(Pickaxe::Iron)));
+
+        let first_person = Pose::default().hands(camera, 16.0 / 9.0, hands);
+        let third_person = Pose::default().body(Vec3::ZERO, 0.0, 0.0, hands);
+
+        for (label, joints, first_person_view) in [
+            ("first person", first_person, true),
+            ("third person", third_person, false),
+        ] {
+            let transform = HandPose::pickaxe_transform(&joints, first_person_view, PICKAXE_GRIP_Y);
+            let basis = glam::Mat3::from_mat4(transform);
+            // The model runs along +Y from butt to head, and the pick tips span ±X.
+            let shaft = (basis * Vec3::Y).normalize_or_zero();
+            let tip = (basis * Vec3::X).normalize_or_zero();
+
+            assert!(
+                shaft.dot(Vec3::Y) > 0.99,
+                "{label}: shaft is not vertical ({shaft:?})"
+            );
+            assert!(
+                tip.dot(Vec3::NEG_Z) > 0.99,
+                "{label}: a pick tip does not point forward ({tip:?})"
+            );
+        }
+    }
+
+    /// The hand must close around the shaft, with the pick head well clear of the fist.
+    #[test]
+    fn pickaxe_is_gripped_by_the_handle_with_the_head_away_from_the_hand() {
+        let camera = Camera {
+            eye: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+        };
+        let hands = HandPose::default().with_item(Some(Item::Pickaxe(Pickaxe::Iron)));
+        let joints = Pose::default().hands(camera, 16.0 / 9.0, hands);
+        let transform = hands.item_transform(&joints, true);
+        let forearm = joints[Joint::RightForearm as usize];
+        let fist = forearm.transform_point3(vec3(0.0, -FOREARM_LENGTH, 0.0));
+
+        let grip = transform.transform_point3(vec3(0.5, PICKAXE_GRIP_Y, 0.5));
+        let butt = transform.transform_point3(vec3(0.5, 0.0, 0.5));
+        let head = transform.transform_point3(vec3(0.5, 1.21, 0.5));
+
+        // The grip sits on the fist, and the butt stays below it (the hand holds the shaft low).
+        assert!(
+            (grip - fist).length() < 0.12,
+            "grip {:?} is away from the fist {:?}",
+            grip,
+            fist
+        );
+        assert!(
+            (grip - butt).length() < (head - grip).length(),
+            "the hand is closer to the butt than to the head"
+        );
+
+        // The head clears the fist by well over the length of the visible shaft.
+        let clearance = (head - fist).length();
+        assert!(clearance > 0.20, "head {clearance:.3} from the fist");
+    }
+
+    #[test]
+    fn aimed_a545_sights_align_above_the_crosshair() {
+        let camera = Camera {
+            eye: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+        };
+        let hands = HandPose {
+            item: Some(Item::Rifle),
+            lowered: 0.0,
+            extension: 0.0,
+            fire: 0.0,
+            aim: 1.0,
+        };
+        let transform = Pose::default().weapon_transform(
+            &[Mat4::IDENTITY; Joint::COUNT],
+            camera,
+            0.0,
+            0.0,
+            true,
+            hands,
+        );
+        let fov = FOV_Y * (1.0 - 0.43 * hands.aim());
+        let projection = camera.view_projection_fov(16.0 / 9.0, fov);
+        for sight in [RIFLE_REAR_SIGHT, RIFLE_FRONT_SIGHT] {
+            let world = transform.transform_point3(sight);
+            let clip = projection * world.extend(1.0);
+            let ndc = Vec2::new(clip.x / clip.w, clip.y / clip.w);
+            assert!(ndc.x.abs() < 0.001, "{ndc:?}");
+            assert!((ndc.y - RIFLE_SIGHT_OFFSET).abs() < 0.002, "{ndc:?}");
+        }
+    }
 }

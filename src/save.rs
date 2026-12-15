@@ -236,6 +236,7 @@ mod tests {
                 cell: ivec3(5, 12, 5),
                 normal: IVec3::Y,
                 block: Block::Grass,
+                distance: 1.0,
             }),
             BlockControls {
                 slot: 2,

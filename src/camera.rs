@@ -1,12 +1,12 @@
 use std::f32::consts::PI;
 
-use glam::{Mat4, Vec3, ivec3};
+use glam::{ivec3, Mat4, Vec3};
 
 use crate::voxel::VoxelWorld;
 
 pub const FOV_Y: f32 = 68.0_f32.to_radians();
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Perspective {
     #[default]
     FirstPerson,

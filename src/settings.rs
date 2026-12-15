@@ -226,6 +226,7 @@ actions! {
     Inventory: "Инвентарь" => Key(Tab),
     Chat: "Чат" => Key(KeyT),
     Perspective: "Сменить вид" => Key(F5),
+    Zoom: "Плавный зум" => Key(KeyC),
     Spawn: "Вернуться на старт" => Key(KeyR),
     Debug: "Отладка" => Key(F3),
     Slot1: "Слот 1" => Key(Digit1),
@@ -444,6 +445,9 @@ mod tests {
         settings.set_fraction(Slider::Sensitivity, 0.65);
 
         let restored = Settings::decode(&settings.encode());
+        assert_eq!(restored.bindings.button(Action::Zoom), Key(KeyC));
+        assert_eq!(Action::Slot1.hotbar_index(), Some(0));
+        assert_eq!(Action::Zoom.hotbar_index(), None);
         assert_eq!(restored.bindings.button(Action::Attack), Key(KeyR));
         assert_eq!(
             restored.bindings.button(Action::Spawn),

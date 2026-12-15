@@ -1,10 +1,14 @@
+use std::sync::OnceLock;
+
 use glam::vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::voxel::{Block, Material, Mesh};
+use crate::{
+    voxel::{Block, Material, Mesh, Vertex},
+    weapon,
+};
 
-/// Pickaxes finish stone in 80% of the usual time, i.e. they are 20% faster.
-pub const PICKAXE_TIME_FACTOR: f32 = 0.8;
+pub const BLOCK_STACK_LIMIT: u8 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Pickaxe {
@@ -35,6 +39,15 @@ impl Pickaxe {
         }
     }
 
+    /// Stone mining time relative to bare hands. Pickaxes are twice as fast as before.
+    pub fn time_factor(self) -> f32 {
+        match self {
+            Self::Wood => 0.425,
+            Self::Stone => 0.35,
+            Self::Iron => 0.25,
+        }
+    }
+
     fn material(self) -> Material {
         match self {
             Self::Wood => Material::Bark,
@@ -46,20 +59,22 @@ impl Pickaxe {
     pub fn mesh(self) -> Mesh {
         let mut mesh = Mesh::default();
         let handle = Material::Bark;
-        mesh.add_box(vec3(0.45, 0.0, 0.45), vec3(0.55, 0.74, 0.55), handle);
+        // Long shaft so the fist clearly closes around the handle, with the head well clear
+        // of the hand. Model spans Y 0..1.29, X 0.06..0.94, centred on XZ 0.5.
+        mesh.add_box(vec3(0.455, 0.0, 0.455), vec3(0.545, 1.15, 0.545), handle);
         mesh.add_box(
-            vec3(0.10, 0.72, 0.42),
-            vec3(0.90, 0.86, 0.58),
+            vec3(0.24, 1.13, 0.42),
+            vec3(0.76, 1.29, 0.58),
             self.material(),
         );
         mesh.add_box(
-            vec3(0.04, 0.76, 0.46),
-            vec3(0.20, 0.88, 0.54),
+            vec3(0.06, 1.17, 0.46),
+            vec3(0.24, 1.29, 0.54),
             self.material(),
         );
         mesh.add_box(
-            vec3(0.80, 0.76, 0.46),
-            vec3(0.96, 0.88, 0.54),
+            vec3(0.76, 1.17, 0.46),
+            vec3(0.94, 1.29, 0.54),
             self.material(),
         );
         mesh
@@ -147,6 +162,13 @@ impl Item {
         self != Self::Block(Block::Air)
     }
 
+    pub fn stack_limit(self) -> u8 {
+        match self {
+            Self::Block(_) => BLOCK_STACK_LIMIT,
+            Self::Pickaxe(_) | Self::Rifle => 1,
+        }
+    }
+
     pub fn can_mine(self, block: Block) -> bool {
         match self {
             Self::Pickaxe(_) => true,
@@ -156,7 +178,9 @@ impl Item {
 
     pub fn mining_time(self, block: Block) -> f32 {
         match self {
-            Self::Pickaxe(_) if block == Block::Stone => block.break_time() * PICKAXE_TIME_FACTOR,
+            Self::Pickaxe(pickaxe) if block == Block::Stone => {
+                block.break_time() * pickaxe.time_factor()
+            }
             _ => block.break_time(),
         }
     }
@@ -165,9 +189,82 @@ impl Item {
         match self {
             Self::Block(block) => block.mesh(),
             Self::Pickaxe(pickaxe) => pickaxe.mesh(),
-            Self::Rifle => Mesh::default(),
+            Self::Rifle => rifle_mesh().clone(),
         }
     }
+
+    /// Cached meshes used for dropped items so the weapon asset is parsed only once.
+    pub fn cached_mesh(self) -> &'static Mesh {
+        static MESHES: OnceLock<Vec<Mesh>> = OnceLock::new();
+        let meshes =
+            MESHES.get_or_init(|| Self::ALL.iter().map(|item| item.build_mesh()).collect());
+        &meshes[self.position_in_all()]
+    }
+
+    fn build_mesh(self) -> Mesh {
+        match self {
+            Self::Block(block) => block.mesh(),
+            Self::Pickaxe(pickaxe) => pickaxe.mesh(),
+            Self::Rifle => rifle_mesh().clone(),
+        }
+    }
+
+    fn position_in_all(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&item| item == self)
+            .expect("item is in Item::ALL")
+    }
+}
+
+pub fn rifle_model() -> &'static weapon::WeaponModel {
+    static RIFLE: OnceLock<weapon::WeaponModel> = OnceLock::new();
+    RIFLE.get_or_init(|| match weapon::a545() {
+        Ok(model) => model,
+        Err(error) => {
+            eprintln!("Rustorium rifle mesh: {error}");
+            weapon::WeaponModel {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                diffuse: weapon::TextureImage {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0; 4],
+                },
+                normal: weapon::TextureImage {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![128, 128, 255, 255],
+                },
+                specular: weapon::TextureImage {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0; 4],
+                },
+            }
+        }
+    })
+}
+
+fn rifle_mesh() -> &'static Mesh {
+    static RIFLE: OnceLock<Mesh> = OnceLock::new();
+    RIFLE.get_or_init(|| {
+        let model = rifle_model();
+        let mut mesh = Mesh::default();
+        mesh.vertices = model
+            .vertices
+            .iter()
+            .map(|vertex| Vertex {
+                position: vertex.position,
+                normal: vertex.normal,
+                uv: vertex.uv,
+                light: 1.0,
+                material: Material::Iron as u32,
+            })
+            .collect();
+        mesh.indices = model.indices.clone();
+        mesh
+    })
 }
 
 #[cfg(test)]
@@ -209,11 +306,24 @@ mod tests {
 
     #[test]
     fn pickaxes_mine_stone_faster_but_keep_other_blocks_unchanged() {
-        for pickaxe in Pickaxe::ALL {
+        for (pickaxe, multiplier) in [
+            (Pickaxe::Wood, 0.425),
+            (Pickaxe::Stone, 0.35),
+            (Pickaxe::Iron, 0.25),
+        ] {
             let item = Item::Pickaxe(pickaxe);
-            assert_eq!(item.mining_time(Block::Stone), 6.0);
+            assert_eq!(item.mining_time(Block::Stone), 7.5 * multiplier);
             assert_eq!(item.mining_time(Block::Wood), Block::Wood.break_time());
         }
         assert_eq!(Item::Block(Block::Stone).mining_time(Block::Stone), 7.5);
+    }
+
+    #[test]
+    fn tools_and_rifles_only_take_one_slot() {
+        for pickaxe in Pickaxe::ALL {
+            assert_eq!(Item::Pickaxe(pickaxe).stack_limit(), 1);
+        }
+        assert_eq!(Item::Rifle.stack_limit(), 1);
+        assert_eq!(Item::Block(Block::Wood).stack_limit(), BLOCK_STACK_LIMIT);
     }
 }

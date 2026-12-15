@@ -41,6 +41,16 @@ pub fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -72,6 +82,13 @@ impl Weapon {
             &model.normal,
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        let specular = upload_texture(
+            device,
+            queue,
+            "A-545 specular",
+            &model.specular,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("A-545 sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -100,6 +117,12 @@ impl Weapon {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &specular.create_view(&Default::default()),
+                    ),
                 },
             ],
         });

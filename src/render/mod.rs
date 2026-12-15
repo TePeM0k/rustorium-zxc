@@ -15,6 +15,7 @@ use winit::{dpi::PhysicalSize, window::Window};
 use crate::{
     appearance::Appearance,
     character::{HandPose, JointTransforms, Pose},
+    effects::{EffectVertex, MAX_EFFECT_VERTICES},
     feedback::ScreenEffects,
     hud::{Hud, HudLayout, Rect, Screen},
     inventory::Items,
@@ -70,6 +71,14 @@ const BLOCK_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout
     array_stride: size_of::<Vertex>() as u64,
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &VERTEX_ATTRIBUTES,
+};
+const EFFECT_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32
+];
+const EFFECT_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: size_of::<EffectVertex>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &EFFECT_ATTRIBUTES,
 };
 
 #[repr(C)]
@@ -225,9 +234,14 @@ pub struct Renderer {
     menu_background_texture: wgpu::BindGroup,
     sky: wgpu::RenderPipeline,
     world: wgpu::RenderPipeline,
+    drop: wgpu::RenderPipeline,
     held: wgpu::RenderPipeline,
     held_meshes: [Option<MeshBuffers>; Item::ALL.len()],
     weapon_pipeline: wgpu::RenderPipeline,
+    weapon_drop_pipeline: wgpu::RenderPipeline,
+    effects_pipeline: wgpu::RenderPipeline,
+    effects_buffer: wgpu::Buffer,
+    effects_count: u32,
     weapon: weapon::Weapon,
     character: Character,
     reticle: wgpu::RenderPipeline,
@@ -238,6 +252,7 @@ pub struct Renderer {
     preview: CharacterPreview,
     mesh: Option<MeshBuffers>,
     drop_mesh: Option<MeshBuffers>,
+    weapon_drop_mesh: Option<MeshBuffers>,
     drawable: bool,
 }
 
@@ -300,7 +315,8 @@ impl Renderer {
                     include_str!("frame.wgsl"),
                     include_str!("world.wgsl"),
                     include_str!("character.wgsl"),
-                    include_str!("weapon.wgsl")
+                    include_str!("weapon.wgsl"),
+                    include_str!("effects.wgsl")
                 )
                 .into(),
             ),
@@ -437,6 +453,14 @@ impl Renderer {
             &[BLOCK_LAYOUT],
             Some(true),
         );
+        let drop = make_pipeline(
+            "Dropped item",
+            &pipeline_layout,
+            "world_vs",
+            "held_fs",
+            &[BLOCK_LAYOUT],
+            Some(true),
+        );
         let held = make_pipeline(
             "Held block",
             &pipeline_layout,
@@ -460,6 +484,55 @@ impl Renderer {
             }],
             Some(true),
         );
+        let weapon_drop_pipeline = make_pipeline(
+            "Dropped A-545",
+            &weapon_pipeline_layout,
+            "weapon_drop_vs",
+            "weapon_fs",
+            &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<crate::weapon::WeaponVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &weapon::ATTRIBUTES,
+            }],
+            Some(true),
+        );
+        let effects_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Tracers and smoke"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("effect_vs"),
+                compilation_options: Default::default(),
+                buffers: &[EFFECT_LAYOUT],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("effect_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let effects_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Effect vertices"),
+            size: (MAX_EFFECT_VERTICES * size_of::<EffectVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let weapon = weapon::Weapon::new(
             &device,
             &queue,
@@ -513,6 +586,7 @@ impl Renderer {
         let mesh =
             (!mesh.indices.is_empty()).then(|| MeshBuffers::voxels(&device, "Voxel mesh", mesh));
         let drop_mesh = None;
+        let weapon_drop_mesh = None;
         if let Some(error) = device.pop_error_scope().await {
             bail!("graphics pipeline validation failed: {error}");
         }
@@ -529,9 +603,14 @@ impl Renderer {
             menu_background_texture,
             sky,
             world,
+            drop,
             held,
             held_meshes,
             weapon_pipeline,
+            weapon_drop_pipeline,
+            effects_pipeline,
+            effects_buffer,
+            effects_count: 0,
             weapon,
             character,
             reticle,
@@ -542,6 +621,7 @@ impl Renderer {
             preview,
             mesh,
             drop_mesh,
+            weapon_drop_mesh,
             drawable: size.width != 0 && size.height != 0,
         })
     }
@@ -584,6 +664,26 @@ impl Renderer {
     pub fn update_drops(&mut self, mesh: &Mesh) {
         self.drop_mesh = (!mesh.indices.is_empty())
             .then(|| MeshBuffers::voxels(&self.device, "Dropped items mesh", mesh));
+    }
+
+    pub fn update_weapon_drops(&mut self, vertices: &[crate::weapon::WeaponVertex], indices: &[u32]) {
+        self.weapon_drop_mesh = (!indices.is_empty()).then(|| {
+            MeshBuffers::new(
+                &self.device,
+                "Dropped A-545 mesh",
+                bytemuck::cast_slice(vertices),
+                indices,
+            )
+        });
+    }
+
+    pub fn update_effects(&mut self, vertices: &[EffectVertex]) {
+        let count = vertices.len().min(MAX_EFFECT_VERTICES);
+        if count > 0 {
+            self.queue
+                .write_buffer(&self.effects_buffer, 0, bytemuck::cast_slice(&vertices[..count]));
+        }
+        self.effects_count = count as u32;
     }
 
     pub fn set_appearance(&mut self, appearance: Appearance) {
@@ -654,13 +754,19 @@ impl Renderer {
                     mesh.draw(&mut pass, 0);
                 }
                 if let Some(mesh) = &self.drop_mesh {
-                    pass.set_pipeline(&self.world);
+                    pass.set_pipeline(&self.drop);
+                    mesh.draw(&mut pass, 0);
+                }
+                if let Some(mesh) = &self.weapon_drop_mesh {
+                    pass.set_pipeline(&self.weapon_drop_pipeline);
+                    pass.set_bind_group(1, &self.weapon.binding, &[]);
                     mesh.draw(&mut pass, 0);
                 }
                 if in_game && !player.first_person {
                     self.character.draw(&mut pass, &self.character.pose, false);
                     self.draw_weapon(&mut pass, player);
                     self.draw_held(&mut pass, player.held_item);
+                    self.draw_effects(&mut pass);
                     if frame.reticle {
                         self.draw_reticle(&mut pass);
                     }
@@ -681,6 +787,7 @@ impl Renderer {
             self.character.draw(&mut pass, &self.character.pose, true);
             self.draw_weapon(&mut pass, player);
             self.draw_held(&mut pass, player.held_item);
+            self.draw_effects(&mut pass);
             if frame.reticle {
                 self.draw_reticle(&mut pass);
             }
@@ -785,6 +892,15 @@ impl Renderer {
             pass.set_bind_group(1, &self.weapon.binding, &[]);
             self.weapon.mesh.draw(pass, 0);
         }
+    }
+
+    fn draw_effects(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.effects_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.effects_pipeline);
+        pass.set_vertex_buffer(0, self.effects_buffer.slice(..));
+        pass.draw(0..self.effects_count, 0..1);
     }
 
     fn draw_held(&self, pass: &mut wgpu::RenderPass<'_>, item: Option<Item>) {
