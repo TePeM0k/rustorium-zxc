@@ -13,6 +13,7 @@ mod inventory;
 mod item;
 mod launcher;
 mod menu;
+mod net;
 mod player;
 mod render;
 mod save;

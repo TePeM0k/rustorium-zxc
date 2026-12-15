@@ -195,7 +195,13 @@ fn upload_texture(
     texture
 }
 
-fn downsample(pixels: &[u8], width: u32, height: u32, next_width: u32, next_height: u32) -> Vec<u8> {
+fn downsample(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    next_width: u32,
+    next_height: u32,
+) -> Vec<u8> {
     let mut output = vec![0; next_width as usize * next_height as usize * 4];
     for y in 0..next_height as usize {
         for x in 0..next_width as usize {

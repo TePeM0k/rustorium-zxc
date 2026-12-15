@@ -1,7 +1,11 @@
-use std::{f32::consts::TAU, sync::Arc, time::Instant};
+use std::{
+    f32::consts::TAU,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
-use glam::{Vec2, vec2};
+use glam::{IVec3, Vec2, Vec3, vec2};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
@@ -10,11 +14,13 @@ use winit::{
     },
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, CursorIcon, Window, WindowId},
+    window::{CursorGrabMode, CursorIcon, Fullscreen, Window, WindowId},
 };
 
 use crate::{
-    camera::Perspective,
+    appearance::Appearance,
+    camera::{Camera, Perspective},
+    character::{Animation, HandPose, Motion},
     debug::DebugHud,
     feedback::Feedback,
     hud::{
@@ -23,15 +29,19 @@ use crate::{
     input::Input,
     inventory::Slot,
     launcher::{Choice, Launcher},
-    menu::{CharacterCreator, Credits, MainMenu, MenuAction, WorldCreator, WorldMenu},
+    menu::{CharacterCreator, Credits, MainMenu, MenuAction, NetworkMenu, WorldCreator, WorldMenu},
+    net::{Discovery, NetEvent, PlayerInfo, PlayerState, Session},
     player::Movement,
-    render::{Backend, Frame, Renderer},
+    render::{Backend, Frame, RemotePlayerView, Renderer},
     save::{CharacterProfile, Saves, WorldEntry, WorldProgress},
-    scene::{BlockControls, GameMode, PlayerEvent, Scene, Terrain},
-    settings::{Action, Button, Settings, Slider},
+    scene::{BlockControls, GameMode, PlayerEvent, Scene, Terrain, WorldSettings},
+    settings::{Action, Button, Settings, Slider, WindowMode},
 };
 
 const FIXED_STEP: f32 = 1.0 / 120.0;
+const REMOTE_INTERP: f32 = 0.10;
+const REMOTE_WALK_SPEED: f32 = 4.5;
+const REMOTE_SPRINT_SPEED: f32 = 7.0;
 const USAGE: &str = "Usage: rustorium [--backend vulkan|opengl]\nRun without arguments to choose a renderer in the launcher.";
 
 pub fn run() -> Result<()> {
@@ -147,24 +157,40 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::Wait);
-        if let State::Playing(game) = &self.state
-            && !game.occluded
-        {
-            if game.world_running()
-                || matches!(game.hud.screen, Screen::Credits(_))
-                || game.feedback.is_animating(game.last_frame)
-            {
-                game.window.request_redraw();
-            } else if matches!(game.hud.screen, Screen::Game)
-                && let Some(until) = game.hud.chat.recent_until
-                && game.last_frame < until
-            {
-                if Instant::now() >= until {
-                    game.window.request_redraw();
-                } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(until));
+        let State::Playing(game) = &self.state else {
+            return;
+        };
+        if game.occluded {
+            return;
+        }
+        let animating = game.world_running()
+            || game.net.is_some()
+            || matches!(game.hud.screen, Screen::Credits(_) | Screen::Network(_))
+            || game.feedback.is_animating(game.last_frame);
+        let now = Instant::now();
+        let mut deadline = None;
+        if animating {
+            if let Some(interval) = game.frame_interval() {
+                let next = game.last_frame + interval;
+                if next > now {
+                    deadline = Some(next);
                 }
             }
+            if deadline.is_none() {
+                game.window.request_redraw();
+            }
+        } else if matches!(game.hud.screen, Screen::Game)
+            && let Some(until) = game.hud.chat.recent_until
+            && game.last_frame < until
+        {
+            if now >= until {
+                game.window.request_redraw();
+            } else {
+                deadline = Some(until);
+            }
+        }
+        if let Some(until) = deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(until));
         }
     }
 }
@@ -191,7 +217,124 @@ struct Game {
     captured: bool,
     occluded: bool,
     last_frame: Instant,
+    windowed_size: PhysicalSize<u32>,
     accumulator: f32,
+    net: Option<Session>,
+    net_discovery: Option<Discovery>,
+    net_joined: bool,
+    remotes: Vec<RemoteAvatar>,
+}
+
+struct RemoteAvatar {
+    info: PlayerInfo,
+    state: Option<PlayerState>,
+    previous: PlayerState,
+    received: Instant,
+    animation: Animation,
+    last_feet: Vec3,
+    last_step: Instant,
+}
+
+impl RemoteAvatar {
+    fn new(info: PlayerInfo, state: Option<PlayerState>, now: Instant) -> Self {
+        let (feet, yaw, pitch) = state.as_ref().map_or((Vec3::ZERO, 0.0, 0.0), |state| {
+            (Vec3::from_array(state.feet), state.yaw, state.pitch)
+        });
+        Self {
+            info,
+            previous: state.clone().unwrap_or_default(),
+            state,
+            received: now,
+            animation: Animation::new(vec2(yaw, pitch)),
+            last_feet: feet,
+            last_step: now,
+        }
+    }
+
+    fn shown_at(&self, now: Instant) -> PlayerState {
+        let Some(current) = &self.state else {
+            return self.previous.clone();
+        };
+        let alpha = (now.saturating_duration_since(self.received).as_secs_f32() / REMOTE_INTERP)
+            .clamp(0.0, 1.0);
+        let mut shown = current.clone();
+        shown.feet = Vec3::from_array(self.previous.feet)
+            .lerp(Vec3::from_array(current.feet), alpha)
+            .to_array();
+        shown.yaw = lerp_angle(self.previous.yaw, current.yaw, alpha);
+        shown.pitch = self.previous.pitch + (current.pitch - self.previous.pitch) * alpha;
+        shown
+    }
+
+    fn apply_state(&mut self, state: PlayerState, now: Instant) {
+        if self.state.is_none() {
+            self.previous = state.clone();
+            self.last_feet = Vec3::from_array(state.feet);
+            self.animation = Animation::new(vec2(state.yaw, state.pitch));
+        } else {
+            self.previous = self.shown_at(now);
+        }
+        self.state = Some(state);
+        self.received = now;
+    }
+
+    fn view(&mut self, now: Instant) -> Option<RemotePlayerView> {
+        let shown = self.shown_at(now);
+        let current = self.state.as_ref()?;
+        let dt = now
+            .saturating_duration_since(self.last_step)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        let feet = Vec3::from_array(shown.feet);
+        let mut delta = feet - self.last_feet;
+        let mut speed = delta.length() / dt.max(1e-3);
+        if speed > 32.0 {
+            delta = Vec3::ZERO;
+            speed = 0.0;
+        }
+        self.last_feet = feet;
+        self.last_step = now;
+        let stride = (speed / REMOTE_WALK_SPEED).clamp(0.0, 1.0);
+        let run = ((speed - REMOTE_WALK_SPEED) / (REMOTE_SPRINT_SPEED - REMOTE_WALK_SPEED))
+            .clamp(0.0, 1.0);
+        self.animation.step(
+            Motion {
+                aim: vec2(shown.yaw, shown.pitch),
+                travel: delta,
+                stride,
+                run,
+                vertical_speed: current.velocity_y,
+                grounded: current.grounded,
+                flying: false,
+                landing_speed: 0.0,
+            },
+            dt.max(1e-3),
+        );
+        let pose = self.animation.sample(1.0);
+        let hands = HandPose::default().with_item(current.held);
+        let joints = pose.body(feet, shown.yaw, shown.pitch, hands);
+        let camera = Camera {
+            eye: feet + Vec3::Y * 1.62,
+            yaw: shown.yaw,
+            pitch: shown.pitch,
+            roll: 0.0,
+        };
+        let held_transform = hands.item_transform(&joints, false);
+        let weapon_transform =
+            pose.weapon_transform(&joints, camera, shown.yaw, shown.pitch, false, hands);
+        Some(RemotePlayerView {
+            appearance: self.info.appearance,
+            joints,
+            held: current.held,
+            held_transform,
+            weapon_transform,
+        })
+    }
+}
+
+fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
+    let delta = (to - from + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
+    from + delta * t
 }
 
 impl Game {
@@ -209,11 +352,17 @@ impl Game {
         );
         let scene = Scene::demo();
         let settings = Settings::load();
+        let windowed_size = {
+            let size = window.inner_size();
+            if size.width == 0 || size.height == 0 {
+                PhysicalSize::new(1120, 700)
+            } else {
+                size
+            }
+        };
         let renderer = pollster::block_on(Renderer::new(window.clone(), backend, &scene.mesh()))
             .with_context(|| format!("initialize {} renderer", backend.name()))?;
-        window.set_visible(true);
-        window.request_redraw();
-        Ok(Self {
+        let mut game = Self {
             window,
             renderer,
             scene,
@@ -230,8 +379,20 @@ impl Game {
             captured: false,
             occluded: false,
             last_frame: Instant::now(),
+            windowed_size,
             accumulator: 0.0,
-        })
+            net: None,
+            net_discovery: None,
+            net_joined: false,
+            remotes: Vec::new(),
+        };
+        game.window.set_visible(true);
+        let mode = game.settings.window_mode;
+        game.apply_window_mode(mode);
+        let vsync = game.settings.vsync;
+        game.renderer.set_vsync(vsync);
+        game.window.request_redraw();
+        Ok(game)
     }
 
     fn event(&mut self, event: WindowEvent) -> Result<GameAction> {
@@ -244,6 +405,8 @@ impl Game {
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
                     self.lose_focus();
+                } else if self.settings.window_mode == WindowMode::Windowed {
+                    self.windowed_size = size;
                 }
                 self.renderer.resize(size);
                 self.refresh_ime_position();
@@ -371,6 +534,25 @@ impl Game {
                 }
                 return GameAction::Continue;
             }
+            Screen::Network(menu) => {
+                if pressed && !event.repeat && !menu.connecting {
+                    match key {
+                        Some(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                            if let Some(index) = menu.selected {
+                                self.join_network_world(index);
+                            }
+                        }
+                        Some(KeyCode::ArrowUp) => menu.select_next(-1),
+                        Some(KeyCode::ArrowDown | KeyCode::Tab) => menu.select_next(1),
+                        Some(KeyCode::PageUp) => menu.turn_page(-1),
+                        Some(KeyCode::PageDown) => menu.turn_page(1),
+                        _ => {}
+                    }
+                    self.refresh_cursor();
+                    self.window.request_redraw();
+                }
+                return GameAction::Continue;
+            }
             Screen::WorldCreator(creator) => {
                 if pressed {
                     if matches!(key, Some(KeyCode::Enter | KeyCode::NumpadEnter)) && !event.repeat {
@@ -470,6 +652,7 @@ impl Game {
             }
             Screen::Creator(_) if button == MouseButton::Left => self.creator_button(state),
             Screen::Worlds(_) if pressed && button == MouseButton::Left => self.worlds_click(),
+            Screen::Network(_) if pressed && button == MouseButton::Left => self.network_click(),
             Screen::WorldCreator(_) if pressed && button == MouseButton::Left => {
                 self.world_creator_click();
             }
@@ -490,6 +673,8 @@ impl Game {
         match action {
             MenuAction::Play if menu.in_game => self.resume_game(),
             MenuAction::Play => self.open_saved_character(),
+            MenuAction::Network if !menu.in_game => self.open_network(),
+            MenuAction::Network => {}
             MenuAction::Settings => self.set_screen(Screen::Settings(SettingsMenu {
                 menu,
                 ..SettingsMenu::default()
@@ -601,6 +786,95 @@ impl Game {
         self.set_screen(Screen::Worlds(menu));
     }
 
+    fn open_network(&mut self) {
+        if self.character.is_none() {
+            self.character = self.saves.load_character().ok().flatten();
+        }
+        self.net_discovery = Some(Discovery::new());
+        self.set_screen(Screen::Network(NetworkMenu::new()));
+    }
+
+    fn close_network(&mut self) {
+        self.net_discovery = None;
+        if !self.net_joined {
+            self.net = None;
+        }
+        self.set_screen(Screen::default());
+    }
+
+    fn network_click(&mut self) {
+        let Some(point) = self.hud.cursor else { return };
+        let layout = self.layout();
+        let Screen::Network(menu) = &mut self.hud.screen else {
+            return;
+        };
+        if menu.connecting {
+            return;
+        }
+        if layout.network_back().contains(point) {
+            self.close_network();
+        } else if let Some(index) = layout.network_row_at(point, menu) {
+            menu.selected = Some(index);
+            self.join_network_world(index);
+        } else if let Some(step) = [-1, 1]
+            .into_iter()
+            .find(|&step| layout.network_page_button(step).contains(point))
+        {
+            menu.turn_page(step);
+        }
+        self.refresh_cursor();
+        self.window.request_redraw();
+    }
+
+    fn local_profile(&mut self) -> CharacterProfile {
+        if self.character.is_none() {
+            self.character = self.saves.load_character().ok().flatten();
+        }
+        self.character.clone().unwrap_or_else(|| CharacterProfile {
+            name: "Игрок".into(),
+            appearance: Appearance::default(),
+        })
+    }
+
+    fn join_network_world(&mut self, index: usize) {
+        if self.net.is_some() {
+            return;
+        }
+        let world = match &self.hud.screen {
+            Screen::Network(menu) => menu.worlds.get(index).cloned(),
+            _ => None,
+        };
+        let Some(world) = world else {
+            return;
+        };
+        let profile = self.local_profile();
+        let preview = Scene::for_world(&world.settings);
+        let held = preview.items.hotbar(0).map(|stack| stack.item);
+        let initial = preview.net_state(held);
+        match Session::join(world.addr, &profile.name, profile.appearance, &initial) {
+            Ok(session) => {
+                self.renderer.set_appearance(profile.appearance);
+                self.net = Some(session);
+                self.net_joined = false;
+                self.remotes.clear();
+                self.net_discovery = None;
+                if let Screen::Network(menu) = &mut self.hud.screen {
+                    menu.connecting = true;
+                    menu.error = None;
+                }
+                self.window.request_redraw();
+            }
+            Err(error) => {
+                eprintln!("Rustorium multiplayer join {}: {error}", world.addr);
+                if let Screen::Network(menu) = &mut self.hud.screen {
+                    menu.connecting = false;
+                    menu.error = Some("Не удалось подключиться к миру.".into());
+                }
+                self.window.request_redraw();
+            }
+        }
+    }
+
     fn worlds_click(&mut self) {
         let Some(point) = self.hud.cursor else { return };
         let layout = self.layout();
@@ -678,6 +952,10 @@ impl Game {
             .find(|&option| layout.world_creator_mode(option).contains(point))
         {
             creator.mode = mode;
+        } else if layout.world_creator_multiplayer(false).contains(point) {
+            creator.multiplayer = false;
+        } else if layout.world_creator_multiplayer(true).contains(point) {
+            creator.multiplayer = true;
         }
         self.refresh_cursor();
         self.window.request_redraw();
@@ -704,15 +982,74 @@ impl Game {
     }
 
     fn enter_world(&mut self, world: WorldEntry, scene: Scene, slot: usize) {
-        self.scene = scene;
+        let settings = world.settings.clone();
         self.active_world = Some(world);
+        self.setup_world(scene, slot);
+        if settings.multiplayer {
+            self.host_multiplayer(settings);
+        } else {
+            self.stop_network();
+        }
+        self.resume_game();
+    }
+
+    fn setup_world(&mut self, scene: Scene, slot: usize) {
+        self.scene = scene;
+        self.scene.set_player_id(0);
         self.renderer.update_world(&self.scene.mesh());
         self.hud.chat = Default::default();
         self.hud.select_hotbar_slot(slot);
         self.feedback.reset();
         self.perspective = Perspective::default();
         self.accumulator = 0.0;
-        self.resume_game();
+    }
+
+    fn host_multiplayer(&mut self, settings: WorldSettings) {
+        self.stop_network();
+        let profile = self.local_profile();
+        self.renderer.set_appearance(profile.appearance);
+        let info = PlayerInfo {
+            id: 0,
+            name: profile.name,
+            appearance: profile.appearance,
+        };
+        let edits = self.scene.block_edits();
+        match Session::host(settings, info, edits) {
+            Ok(session) => {
+                if let Some((addr, discovery)) = session.host_status() {
+                    eprintln!("Rustorium multiplayer: TCP {addr}, LAN discovery: {discovery}");
+                }
+                self.net = Some(session);
+                self.net_joined = true;
+                let drops = self.scene.drops_snapshot();
+                if let Some(session) = &mut self.net {
+                    for drop in drops {
+                        session.send_drop(drop);
+                    }
+                }
+                self.hud.chat.push(
+                    "Мир открыт для сетевой игры в локальной сети.",
+                    true,
+                    Instant::now(),
+                );
+            }
+            Err(error) => {
+                eprintln!("Rustorium multiplayer host: {error}");
+                self.net = None;
+                self.net_joined = false;
+                self.hud.chat.push(
+                    "Не удалось открыть мир для сетевой игры.",
+                    true,
+                    Instant::now(),
+                );
+            }
+        }
+    }
+
+    fn stop_network(&mut self) {
+        self.net = None;
+        self.net_joined = false;
+        self.remotes.clear();
     }
 
     fn save_active_world(&mut self) -> bool {
@@ -733,6 +1070,8 @@ impl Game {
 
     fn leave_world(&mut self) {
         if self.save_active_world() {
+            self.stop_network();
+            self.net_discovery = None;
             self.active_world = None;
             self.scene = Scene::demo();
             self.renderer.update_world(&self.scene.mesh());
@@ -744,6 +1083,7 @@ impl Game {
 
     fn try_exit(&mut self) -> GameAction {
         if self.save_active_world() {
+            self.stop_network();
             GameAction::Exit
         } else {
             if self.captured {
@@ -832,6 +1172,7 @@ impl Game {
             Screen::Menu(_) => {}
             Screen::Creator(_) => self.close_character_creator(),
             Screen::Worlds(_) => self.set_screen(Screen::default()),
+            Screen::Network(_) => self.close_network(),
             Screen::WorldCreator(_) => self.open_worlds(),
             Screen::Credits(credits) => {
                 let menu = credits.menu;
@@ -923,6 +1264,8 @@ impl Game {
                 self.hud
                     .chat
                     .push("Неизвестная команда. Введите /help.", true, now);
+            } else if let Some(session) = &mut self.net {
+                session.send_chat(message);
             }
         }
         self.close_overlay(resume_play);
@@ -931,6 +1274,45 @@ impl Game {
     fn layout(&self) -> HudLayout {
         self.renderer
             .hud_layout(self.window.scale_factor(), self.scene.items.is_admin())
+    }
+
+    fn frame_interval(&self) -> Option<Duration> {
+        let limit = self.settings.fps_limit();
+        (limit > 0).then(|| Duration::from_secs_f32(1.0 / f32::from(limit)))
+    }
+
+    fn apply_window_mode(&mut self, mode: WindowMode) {
+        match mode {
+            WindowMode::Windowed => {
+                self.window.set_fullscreen(None);
+                self.window.set_decorations(true);
+                let _ = self.window.request_inner_size(self.windowed_size);
+            }
+            WindowMode::Fullscreen => {
+                self.window.set_decorations(true);
+                let monitor = self.window.current_monitor();
+                let video_mode = monitor.as_ref().and_then(|monitor| {
+                    monitor.video_modes().find(|video| {
+                        video.size() == monitor.size()
+                            && Some(video.refresh_rate_millihertz())
+                                == monitor.refresh_rate_millihertz()
+                    })
+                });
+                let fullscreen = match video_mode {
+                    Some(video) => Fullscreen::Exclusive(video),
+                    None => Fullscreen::Borderless(monitor),
+                };
+                self.window.set_fullscreen(Some(fullscreen));
+            }
+            WindowMode::Borderless => {
+                self.window.set_fullscreen(None);
+                self.window.set_decorations(false);
+                if let Some(monitor) = self.window.current_monitor() {
+                    self.window.set_outer_position(monitor.position());
+                    let _ = self.window.request_inner_size(monitor.size());
+                }
+            }
+        }
     }
 
     fn refresh_ime_position(&self) {
@@ -1031,6 +1413,18 @@ impl Game {
         {
             menu.slider = Some(slider);
             self.move_slider(slider, point.x);
+        } else if menu.page == SettingsPage::Graphics
+            && let Some(mode) = WindowMode::ALL
+                .into_iter()
+                .find(|&mode| layout.settings_window_mode(mode).contains(point))
+        {
+            self.settings.window_mode = mode;
+            self.apply_window_mode(mode);
+            self.save_settings();
+        } else if menu.page == SettingsPage::Graphics && layout.settings_vsync().contains(point) {
+            self.settings.vsync = !self.settings.vsync;
+            self.renderer.set_vsync(self.settings.vsync);
+            self.save_settings();
         } else if menu.page == SettingsPage::Keys {
             menu.binding = Action::ALL
                 .into_iter()
@@ -1164,6 +1558,19 @@ impl Game {
                 {
                     CursorIcon::Pointer
                 }
+                Screen::Network(menu)
+                    if !menu.connecting
+                        && cursor.is_some_and(|p| {
+                            layout.network_back().contains(p)
+                                || layout.network_row_at(p, menu).is_some()
+                                || [-1, 1].into_iter().any(|step| {
+                                    menu.page_in_direction(step).is_some()
+                                        && layout.network_page_button(step).contains(p)
+                                })
+                        }) =>
+                {
+                    CursorIcon::Pointer
+                }
                 Screen::WorldCreator(creator) => match cursor {
                     Some(p) if layout.world_creator_name().contains(p) => CursorIcon::Text,
                     Some(p)
@@ -1175,7 +1582,10 @@ impl Game {
                                 .any(|option| layout.world_creator_terrain(option).contains(p))
                             || GameMode::ALL
                                 .into_iter()
-                                .any(|option| layout.world_creator_mode(option).contains(p)) =>
+                                .any(|option| layout.world_creator_mode(option).contains(p))
+                            || [false, true].into_iter().any(|enabled| {
+                                layout.world_creator_multiplayer(enabled).contains(p)
+                            }) =>
                     {
                         CursorIcon::Pointer
                     }
@@ -1241,12 +1651,23 @@ impl Game {
                 Screen::Credits(_) => "Разработчики",
                 Screen::Creator(creator) => creator.title(),
                 Screen::Worlds(_) => "Миры",
+                Screen::Network(_) => "Сетевая игра",
                 Screen::WorldCreator(_) => "Создание мира",
                 Screen::Settings(_) => "Настройки",
             }
         };
-        let hint = match &self.active_world {
-            Some(world) => format!("{} — {hint}", world.settings.name),
+        let world_name = self
+            .active_world
+            .as_ref()
+            .map(|world| world.settings.name.as_str())
+            .or_else(|| {
+                self.net
+                    .as_ref()
+                    .filter(|session| !session.is_host())
+                    .map(|session| session.settings().name.as_str())
+            });
+        let hint = match world_name {
+            Some(name) => format!("{name} — {hint}"),
             None => hint.to_owned(),
         };
         self.window.set_title(&game_title(self.backend, &hint));
@@ -1304,6 +1725,165 @@ impl Game {
         self.captured || matches!(self.hud.screen, Screen::Inventory(_) | Screen::Chat { .. })
     }
 
+    fn poll_network(&mut self, now: Instant) {
+        if let Screen::Network(menu) = &mut self.hud.screen
+            && let Some(discovery) = &mut self.net_discovery
+            && discovery.poll(now)
+        {
+            menu.set_worlds(discovery.worlds());
+        }
+        if self.net.is_none() {
+            return;
+        }
+        let local = if self.net_joined {
+            let held = self
+                .scene
+                .items
+                .hotbar(self.hud.active_slot)
+                .map(|stack| stack.item);
+            Some(self.scene.net_state(held))
+        } else {
+            None
+        };
+        let events = {
+            let Some(session) = self.net.as_mut() else {
+                return;
+            };
+            let events = session.poll(now, local.as_ref());
+            if !session.is_host()
+                && let Some(local) = &local
+            {
+                session.send_state(local, now);
+            }
+            events
+        };
+        for event in events {
+            self.handle_net_event(event, now);
+            if self.net.is_none() {
+                break;
+            }
+        }
+    }
+
+    fn handle_net_event(&mut self, event: NetEvent, now: Instant) {
+        match event {
+            NetEvent::Welcome {
+                you,
+                settings,
+                players,
+                edits,
+                drops,
+            } => {
+                if self.net_joined {
+                    return;
+                }
+                let mut scene = Scene::for_world(&settings);
+                for (cell, block) in edits {
+                    scene.network_edit(IVec3::from_array(cell), block);
+                }
+                self.setup_world(scene, 0);
+                self.scene.set_player_id(you);
+                for drop in drops {
+                    self.scene.add_drop(drop);
+                }
+                self.active_world = None;
+                self.remotes.clear();
+                for snapshot in players {
+                    if snapshot.info.id == you {
+                        continue;
+                    }
+                    self.remotes
+                        .push(RemoteAvatar::new(snapshot.info, snapshot.state, now));
+                }
+                self.net_joined = true;
+                self.hud
+                    .chat
+                    .push("Подключение к сетевому миру установлено.", true, now);
+                self.resume_game();
+            }
+            NetEvent::PlayerJoined(info) => {
+                if !self.remotes.iter().any(|avatar| avatar.info.id == info.id) {
+                    self.hud
+                        .chat
+                        .push(format!("{} присоединился к игре.", info.name), true, now);
+                    self.remotes.push(RemoteAvatar::new(info, None, now));
+                    self.window.request_redraw();
+                }
+            }
+            NetEvent::PlayerLeft(id) => {
+                if let Some(index) = self.remotes.iter().position(|avatar| avatar.info.id == id) {
+                    let avatar = self.remotes.remove(index);
+                    self.hud
+                        .chat
+                        .push(format!("{} покинул игру.", avatar.info.name), true, now);
+                    self.window.request_redraw();
+                }
+            }
+            NetEvent::PlayerState(state) => {
+                if let Some(avatar) = self
+                    .remotes
+                    .iter_mut()
+                    .find(|avatar| avatar.info.id == state.id)
+                {
+                    avatar.apply_state(state, now);
+                }
+            }
+            NetEvent::BlockEdit { cell, block } => {
+                if self.scene.network_edit(IVec3::from_array(cell), block) {
+                    self.renderer.update_world(&self.scene.mesh());
+                    self.window.request_redraw();
+                }
+            }
+            NetEvent::Chat { from, text } => {
+                self.hud.chat.push(format!("{from}: {text}"), false, now);
+                self.window.request_redraw();
+            }
+            NetEvent::DropSpawned(drop) => {
+                if self.scene.add_drop(drop) {
+                    self.window.request_redraw();
+                }
+            }
+            NetEvent::DropTaken(id) => {
+                if self.scene.remove_drop(id) {
+                    self.window.request_redraw();
+                }
+            }
+            NetEvent::Disconnected(reason) => {
+                let joining = !self.net_joined;
+                self.stop_network();
+                if joining {
+                    if self.net_discovery.is_none() {
+                        self.net_discovery = Some(Discovery::new());
+                    }
+                    if let Screen::Network(menu) = &mut self.hud.screen {
+                        menu.connecting = false;
+                        menu.error = Some(format!("Соединение не установлено: {reason}"));
+                    }
+                } else {
+                    self.hud
+                        .chat
+                        .push(format!("Сетевое соединение потеряно: {reason}"), true, now);
+                }
+                self.window.request_redraw();
+            }
+            NetEvent::Rejected(reason) => {
+                self.stop_network();
+                if self.net_discovery.is_none() {
+                    self.net_discovery = Some(Discovery::new());
+                }
+                if let Screen::Network(menu) = &mut self.hud.screen {
+                    menu.connecting = false;
+                    menu.error = Some(reason);
+                } else {
+                    self.hud
+                        .chat
+                        .push(format!("Сервер отклонил подключение: {reason}"), true, now);
+                }
+                self.window.request_redraw();
+            }
+        }
+    }
+
     fn redraw(&mut self) -> Result<()> {
         if self.occluded {
             return Ok(());
@@ -1316,6 +1896,7 @@ impl Game {
         {
             self.set_screen(Screen::Menu(credits.menu));
         }
+        self.poll_network(now);
         if self.world_running() {
             self.simulate(elapsed, now);
             self.renderer.update_drops(&self.scene.drop_mesh());
@@ -1336,7 +1917,11 @@ impl Game {
             if self.input.take(Action::Drop) {
                 let all = self.input.held_button(Button::Key(KeyCode::ControlLeft))
                     || self.input.held_button(Button::Key(KeyCode::ControlRight));
-                self.scene.drop_hotbar(self.hud.active_slot, all);
+                if let Some(drop) = self.scene.drop_hotbar(self.hud.active_slot, all)
+                    && let Some(session) = &mut self.net
+                {
+                    session.send_drop(drop);
+                }
             }
             let controls = BlockControls {
                 slot: self.hud.active_slot,
@@ -1355,6 +1940,16 @@ impl Game {
             if edit.changed {
                 self.renderer.update_world(&self.scene.mesh());
                 target = self.scene.block_target(interpolation);
+            }
+            if let Some((cell, block)) = edit.edit
+                && let Some(session) = &mut self.net
+            {
+                session.send_block_edit(cell, block);
+            }
+            if let Some(session) = &mut self.net {
+                for drop in edit.drops {
+                    session.send_drop(drop);
+                }
             }
             if let Some(block) = edit.impact {
                 self.feedback.react(PlayerEvent::BlockImpact(block), now);
@@ -1379,6 +1974,11 @@ impl Game {
                 self.captured,
             )
         });
+        let remote_views = self
+            .remotes
+            .iter_mut()
+            .filter_map(|avatar| avatar.view(now))
+            .collect::<Vec<_>>();
         let presented = self.renderer.draw(
             &self.window,
             Frame {
@@ -1386,6 +1986,7 @@ impl Game {
                 hud: &self.hud,
                 items: &self.scene.items,
                 settings: &self.settings,
+                remotes: &remote_views,
                 reticle: self.captured
                     && (player.first_person || !matches!(self.perspective, Perspective::Front)),
                 highlight: target.map(|hit| hit.cell),
@@ -1415,6 +2016,7 @@ impl Game {
             direction: self.input.movement(&self.settings.bindings),
             sprint: self.input.held(&self.settings.bindings, Action::Sprint),
             ascend: self.input.held(&self.settings.bindings, Action::Jump),
+            descend: self.input.held(&self.settings.bindings, Action::Descend),
             ..Movement::default()
         };
         self.accumulator += elapsed;
@@ -1432,6 +2034,12 @@ impl Game {
                     self.refresh_cursor();
                     break;
                 }
+            }
+        }
+        let removed = self.scene.take_removed_drops();
+        if let Some(session) = &mut self.net {
+            for id in removed {
+                session.send_take(id);
             }
         }
     }

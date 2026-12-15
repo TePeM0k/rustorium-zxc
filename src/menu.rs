@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use crate::{
     appearance::Appearance,
+    net::DiscoveredWorld,
     save::{CharacterProfile, WorldEntry},
     scene::{GameMode, Terrain, WorldSettings},
     text_input::TextInput,
@@ -29,6 +30,7 @@ impl MainMenu {
 pub enum MenuAction {
     #[default]
     Play,
+    Network,
     Settings,
     Credits,
     SaveAndExit,
@@ -40,7 +42,14 @@ impl MenuAction {
         if in_game {
             &[Self::Play, Self::Settings, Self::Credits, Self::SaveAndExit]
         } else {
-            &[Self::Play, Self::Settings, Self::Credits, Self::Exit]
+            // Network play is only reachable from the main menu.
+            &[
+                Self::Play,
+                Self::Network,
+                Self::Settings,
+                Self::Credits,
+                Self::Exit,
+            ]
         }
     }
 
@@ -48,6 +57,7 @@ impl MenuAction {
         match self {
             Self::Play if in_game => "Продолжить",
             Self::Play => "Играть",
+            Self::Network => "Сетевая игра",
             Self::Settings => "Настройки",
             Self::Credits => "Разработчики",
             Self::SaveAndExit => "Сохранить и выйти",
@@ -189,6 +199,7 @@ pub struct WorldCreator {
     pub name: TextInput,
     pub terrain: Terrain,
     pub mode: GameMode,
+    pub multiplayer: bool,
     pub error: Option<&'static str>,
 }
 
@@ -198,6 +209,7 @@ impl Default for WorldCreator {
             name: TextInput::new(WorldSettings::NAME_LIMIT),
             terrain: Terrain::default(),
             mode: GameMode::default(),
+            multiplayer: false,
             error: None,
         }
     }
@@ -213,6 +225,113 @@ impl WorldCreator {
             name: self.name.text().trim().to_owned(),
             terrain: self.terrain,
             mode: self.mode,
+            multiplayer: self.multiplayer,
         })
+    }
+}
+
+/// The "Сетевая игра" screen: live multiplayer worlds discovered on the local network.
+pub struct NetworkMenu {
+    pub worlds: Vec<DiscoveredWorld>,
+    pub page: usize,
+    pub selected: Option<usize>,
+    pub connecting: bool,
+    pub error: Option<String>,
+}
+
+impl NetworkMenu {
+    pub const PAGE_SIZE: usize = 4;
+
+    pub fn new() -> Self {
+        Self {
+            worlds: Vec::new(),
+            page: 0,
+            selected: None,
+            connecting: false,
+            error: None,
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.worlds.len().div_ceil(Self::PAGE_SIZE)
+    }
+
+    pub fn visible_worlds(&self) -> &[DiscoveredWorld] {
+        let first = self.page.min(self.page_count().saturating_sub(1)) * Self::PAGE_SIZE;
+        &self.worlds[first..(first + Self::PAGE_SIZE).min(self.worlds.len())]
+    }
+
+    pub fn page_in_direction(&self, step: isize) -> Option<usize> {
+        self.page
+            .checked_add_signed(step)
+            .filter(|&page| page < self.page_count())
+    }
+
+    pub fn turn_page(&mut self, step: isize) {
+        if let Some(page) = self.page_in_direction(step) {
+            self.page = page;
+            self.selected = Some(page * Self::PAGE_SIZE);
+        }
+    }
+
+    pub fn select_next(&mut self, step: isize) {
+        let count = self.worlds.len();
+        if count == 0 {
+            self.selected = None;
+            return;
+        }
+        let index = self.selected.unwrap_or(if step > 0 { count - 1 } else { 0 });
+        let next = (index as isize + step).rem_euclid(count as isize) as usize;
+        self.selected = Some(next);
+        self.page = next / Self::PAGE_SIZE;
+    }
+
+    /// Replaces the live list, keeping the selection on the same server when possible.
+    pub fn set_worlds(&mut self, worlds: Vec<DiscoveredWorld>) -> bool {
+        if self.worlds == worlds {
+            return false;
+        }
+        let selected_addr = self
+            .selected
+            .and_then(|index| self.worlds.get(index))
+            .map(|world| world.addr);
+        self.worlds = worlds;
+        self.selected = selected_addr
+            .and_then(|addr| self.worlds.iter().position(|world| world.addr == addr))
+            .or_else(|| (!self.worlds.is_empty()).then_some(0));
+        let pages = self.page_count();
+        if pages == 0 {
+            self.page = 0;
+        } else if self.page >= pages {
+            self.page = pages - 1;
+        }
+        if let Some(selected) = self.selected {
+            self.page = selected / Self::PAGE_SIZE;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_tab_exists_only_in_the_main_menu() {
+        assert!(MenuAction::available(true).contains(&MenuAction::Play));
+        assert!(!MenuAction::available(true).contains(&MenuAction::Network));
+        assert!(MenuAction::available(false).contains(&MenuAction::Network));
+        assert_eq!(MenuAction::Network.label(false), "Сетевая игра");
+        assert_eq!(MenuAction::available(true).len(), 4);
+        assert_eq!(MenuAction::available(false).len(), 5);
+    }
+
+    #[test]
+    fn world_creator_stores_the_multiplayer_choice() {
+        let mut creator = WorldCreator::default();
+        creator.name.insert("Друзья");
+        assert!(!creator.settings().unwrap().multiplayer);
+        creator.multiplayer = true;
+        assert!(creator.settings().unwrap().multiplayer);
     }
 }

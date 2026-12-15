@@ -14,7 +14,7 @@ use crate::{
     settings,
 };
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CharacterProfile {
     pub name: String,
     pub appearance: Appearance,
@@ -219,11 +219,13 @@ mod tests {
             name: "Долина / 1".into(),
             terrain: Terrain::Flat,
             mode: GameMode::Creative,
+            multiplayer: true,
         })?;
         let islands = saves.create_world(WorldSettings {
             name: flat.settings.name.clone(),
             terrain: Terrain::Islands,
             mode: GameMode::Survival,
+            multiplayer: false,
         })?;
         assert_ne!(flat.directory, islands.directory);
 
@@ -269,7 +271,9 @@ mod tests {
         assert!(
             restored.settings.mode == GameMode::Creative
                 && restored.settings.terrain == Terrain::Flat
+                && restored.settings.multiplayer
         );
+        assert!(!worlds.iter().any(|entry| entry.settings.multiplayer && entry.settings.name != "Долина / 1"));
         let progress = restored.load_progress()?.unwrap();
         assert_eq!(progress.active_slot, 2);
         let mut scene = Scene::for_world(&restored.settings);

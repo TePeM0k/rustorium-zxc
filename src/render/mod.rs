@@ -104,7 +104,9 @@ impl ViewUniform {
         let scale = (frame.player.fov_y * 0.5).tan();
         let (forward, right, up) = camera.basis();
         Self {
-            view_projection: camera.view_projection_fov(aspect, frame.player.fov_y).to_cols_array_2d(),
+            view_projection: camera
+                .view_projection_fov(aspect, frame.player.fov_y)
+                .to_cols_array_2d(),
             eye: camera.eye.extend(1.0).to_array(),
             forward: forward.extend(0.0).to_array(),
             right: (right * scale * aspect).extend(0.0).to_array(),
@@ -210,11 +212,21 @@ struct CharacterPreview {
     idle_joints: JointTransforms,
 }
 
+/// A remote player's avatar, posed on the CPU for this frame.
+pub struct RemotePlayerView {
+    pub appearance: Appearance,
+    pub joints: JointTransforms,
+    pub held: Option<Item>,
+    pub held_transform: Mat4,
+    pub weapon_transform: Mat4,
+}
+
 pub struct Frame<'a> {
     pub player: &'a PlayerView,
     pub hud: &'a Hud,
     pub items: &'a Items,
     pub settings: &'a Settings,
+    pub remotes: &'a [RemotePlayerView],
     pub reticle: bool,
     pub highlight: Option<IVec3>,
     pub mining_progress: f32,
@@ -250,6 +262,16 @@ pub struct Renderer {
     hud_overlay: HudOverlay,
     camera: Uniform,
     preview: CharacterPreview,
+    character_layout: wgpu::BindGroupLayout,
+    transform_layout: wgpu::BindGroupLayout,
+    remote_poses: Vec<Uniform>,
+    remote_item_poses: Vec<Uniform>,
+    remote_weapon_poses: Vec<Uniform>,
+    remote_meshes: Vec<(Appearance, MeshBuffers)>,
+    remote_draw: Vec<usize>,
+    remote_held: Vec<Option<Item>>,
+    remote_item_pipeline: wgpu::RenderPipeline,
+    remote_weapon_pipeline: wgpu::RenderPipeline,
     mesh: Option<MeshBuffers>,
     drop_mesh: Option<MeshBuffers>,
     weapon_drop_mesh: Option<MeshBuffers>,
@@ -333,6 +355,12 @@ impl Renderer {
             size_of::<JointTransforms>(),
             wgpu::ShaderStages::VERTEX,
         );
+        let transform_layout = uniform_layout(
+            &device,
+            "Remote item transform",
+            size_of::<[[f32; 4]; 4]>(),
+            wgpu::ShaderStages::VERTEX,
+        );
         let weapon_texture_layout = weapon::texture_layout(&device);
         let camera = Uniform::new(&device, "Camera", &bind_layout, size_of::<ViewUniform>());
         let pose = Uniform::new(
@@ -381,6 +409,16 @@ impl Renderer {
                 bind_group_layouts: &[&bind_layout, &weapon_texture_layout],
                 push_constant_ranges: &[],
             });
+        let remote_item_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Remote item pipeline layout"),
+            bind_group_layouts: &[&bind_layout, &transform_layout],
+            push_constant_ranges: &[],
+        });
+        let remote_weapon_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Remote A-545 pipeline layout"),
+            bind_group_layouts: &[&bind_layout, &weapon_texture_layout, &transform_layout],
+            push_constant_ranges: &[],
+        });
         let make_pipeline = |label,
                              layout: &wgpu::PipelineLayout,
                              vertex,
@@ -488,6 +526,26 @@ impl Renderer {
             "Dropped A-545",
             &weapon_pipeline_layout,
             "weapon_drop_vs",
+            "weapon_fs",
+            &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<crate::weapon::WeaponVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &weapon::ATTRIBUTES,
+            }],
+            Some(true),
+        );
+        let remote_item_pipeline = make_pipeline(
+            "Remote held item",
+            &remote_item_layout,
+            "held_remote_vs",
+            "held_fs",
+            &[BLOCK_LAYOUT],
+            Some(true),
+        );
+        let remote_weapon_pipeline = make_pipeline(
+            "Remote A-545",
+            &remote_weapon_layout,
+            "weapon_remote_vs",
             "weapon_fs",
             &[wgpu::VertexBufferLayout {
                 array_stride: size_of::<crate::weapon::WeaponVertex>() as u64,
@@ -619,11 +677,115 @@ impl Renderer {
             hud_overlay,
             camera,
             preview,
+            character_layout,
+            transform_layout,
+            remote_poses: Vec::new(),
+            remote_item_poses: Vec::new(),
+            remote_weapon_poses: Vec::new(),
+            remote_meshes: Vec::new(),
+            remote_draw: Vec::new(),
+            remote_held: Vec::new(),
+            remote_item_pipeline,
+            remote_weapon_pipeline,
             mesh,
             drop_mesh,
             weapon_drop_mesh,
             drawable: size.width != 0 && size.height != 0,
         })
+    }
+
+    fn prepare_remotes(&mut self, remotes: &[RemotePlayerView]) {
+        self.remote_draw.clear();
+        self.remote_held.clear();
+        if self.remote_poses.len() < remotes.len() {
+            self.remote_poses.resize_with(remotes.len(), || {
+                Uniform::new(
+                    &self.device,
+                    "Remote character joints",
+                    &self.character_layout,
+                    size_of::<JointTransforms>(),
+                )
+            });
+        }
+        if self.remote_item_poses.len() < remotes.len() {
+            self.remote_item_poses.resize_with(remotes.len(), || {
+                Uniform::new(
+                    &self.device,
+                    "Remote held transform",
+                    &self.transform_layout,
+                    size_of::<[[f32; 4]; 4]>(),
+                )
+            });
+            self.remote_weapon_poses.resize_with(remotes.len(), || {
+                Uniform::new(
+                    &self.device,
+                    "Remote weapon transform",
+                    &self.transform_layout,
+                    size_of::<[[f32; 4]; 4]>(),
+                )
+            });
+        }
+        for (index, remote) in remotes.iter().enumerate() {
+            self.remote_poses[index].write(
+                &self.queue,
+                &remote.joints.map(|joint| joint.to_cols_array_2d()),
+            );
+            self.remote_item_poses[index]
+                .write(&self.queue, &remote.held_transform.to_cols_array_2d());
+            self.remote_weapon_poses[index]
+                .write(&self.queue, &remote.weapon_transform.to_cols_array_2d());
+            let mesh_index = match self
+                .remote_meshes
+                .iter()
+                .position(|(appearance, _)| *appearance == remote.appearance)
+            {
+                Some(index) => index,
+                None => {
+                    let mesh = CharacterMesh::explorer(remote.appearance);
+                    let buffers = MeshBuffers::new(
+                        &self.device,
+                        "Remote character mesh",
+                        bytemuck::cast_slice(&mesh.vertices),
+                        &mesh.indices,
+                    );
+                    self.remote_meshes.push((remote.appearance, buffers));
+                    self.remote_meshes.len() - 1
+                }
+            };
+            self.remote_draw.push(mesh_index);
+            self.remote_held.push(remote.held);
+        }
+        self.remote_poses.truncate(remotes.len());
+        self.remote_item_poses.truncate(remotes.len());
+        self.remote_weapon_poses.truncate(remotes.len());
+    }
+
+    fn draw_remote_players(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.remote_draw.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.character.pipeline);
+        for (pose, &mesh_index) in self.remote_poses.iter().zip(&self.remote_draw) {
+            pass.set_bind_group(1, &pose.binding, &[]);
+            self.remote_meshes[mesh_index].1.draw(pass, 0);
+        }
+        for (index, held) in self.remote_held.iter().enumerate() {
+            let Some(item) = held else {
+                continue;
+            };
+            if item.is_rifle() {
+                pass.set_pipeline(&self.remote_weapon_pipeline);
+                pass.set_bind_group(1, &self.weapon.binding, &[]);
+                pass.set_bind_group(2, &self.remote_weapon_poses[index].binding, &[]);
+                self.weapon.mesh.draw(pass, 0);
+            } else if let Some(mesh_index) = Item::ALL.iter().position(|&entry| entry == *item)
+                && let Some(mesh) = &self.held_meshes[mesh_index]
+            {
+                pass.set_pipeline(&self.remote_item_pipeline);
+                pass.set_bind_group(1, &self.remote_item_poses[index].binding, &[]);
+                mesh.draw(pass, 0);
+            }
+        }
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -642,6 +804,20 @@ impl Renderer {
 
     pub fn aspect_ratio(&self) -> f32 {
         self.config.width as f32 / self.config.height as f32
+    }
+
+    pub fn set_vsync(&mut self, enabled: bool) {
+        let present_mode = if enabled {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self.config.present_mode != present_mode {
+            self.config.present_mode = present_mode;
+            if self.drawable {
+                self.surface.configure(&self.device, &self.config);
+            }
+        }
     }
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
@@ -666,7 +842,11 @@ impl Renderer {
             .then(|| MeshBuffers::voxels(&self.device, "Dropped items mesh", mesh));
     }
 
-    pub fn update_weapon_drops(&mut self, vertices: &[crate::weapon::WeaponVertex], indices: &[u32]) {
+    pub fn update_weapon_drops(
+        &mut self,
+        vertices: &[crate::weapon::WeaponVertex],
+        indices: &[u32],
+    ) {
         self.weapon_drop_mesh = (!indices.is_empty()).then(|| {
             MeshBuffers::new(
                 &self.device,
@@ -680,8 +860,11 @@ impl Renderer {
     pub fn update_effects(&mut self, vertices: &[EffectVertex]) {
         let count = vertices.len().min(MAX_EFFECT_VERTICES);
         if count > 0 {
-            self.queue
-                .write_buffer(&self.effects_buffer, 0, bytemuck::cast_slice(&vertices[..count]));
+            self.queue.write_buffer(
+                &self.effects_buffer,
+                0,
+                bytemuck::cast_slice(&vertices[..count]),
+            );
         }
         self.effects_count = count as u32;
     }
@@ -727,6 +910,7 @@ impl Renderer {
             &self.queue,
             &player.joints.map(|joint| joint.to_cols_array_2d()),
         );
+        self.prepare_remotes(frame.remotes);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -761,6 +945,9 @@ impl Renderer {
                     pass.set_pipeline(&self.weapon_drop_pipeline);
                     pass.set_bind_group(1, &self.weapon.binding, &[]);
                     mesh.draw(&mut pass, 0);
+                }
+                if in_game {
+                    self.draw_remote_players(&mut pass);
                 }
                 if in_game && !player.first_person {
                     self.character.draw(&mut pass, &self.character.pose, false);

@@ -30,6 +30,7 @@ const GROUND_BRAKING: f32 = 32.0;
 const AIR_ACCELERATION: f32 = 5.0;
 const FLIGHT_SPEED: f32 = 8.0;
 const FLIGHT_VERTICAL_SPEED: f32 = 6.0;
+const FLIGHT_SPRINT_MULTIPLIER: f32 = 1.8;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct Vitals {
@@ -84,6 +85,7 @@ pub struct Movement {
     pub sprint: bool,
     pub jump: bool,
     pub ascend: bool,
+    pub descend: bool,
 }
 
 pub struct Player {
@@ -191,14 +193,8 @@ impl Player {
             pose.hands(camera, aspect, hands)
         };
         let first_person = orbit.is_none();
-        let weapon_transform = pose.weapon_transform(
-            &joints,
-            camera,
-            self.yaw,
-            self.pitch,
-            first_person,
-            hands,
-        );
+        let weapon_transform =
+            pose.weapon_transform(&joints, camera, self.yaw, self.pitch, first_person, hands);
         PlayerView {
             camera: orbit.unwrap_or(camera),
             fov_y: FOV_Y * (1.0 - 0.43 * hands.aim()) / zoom.max(1.0),
@@ -236,6 +232,22 @@ impl Player {
 
     pub fn feet(&self) -> Vec3 {
         self.feet
+    }
+
+    pub fn yaw(&self) -> f32 {
+        self.yaw
+    }
+
+    pub fn pitch(&self) -> f32 {
+        self.pitch
+    }
+
+    pub fn velocity(&self) -> Vec3 {
+        self.velocity
+    }
+
+    pub fn grounded(&self) -> bool {
+        self.grounded
     }
 
     pub fn die(&mut self) {
@@ -297,8 +309,14 @@ impl Player {
         let right = forward.cross(Vec3::Y);
         let direction = right * movement.direction.x + forward * movement.direction.y;
         if self.flying {
-            let lift = f32::from(movement.ascend) - f32::from(movement.sprint);
-            self.velocity = (direction * FLIGHT_SPEED).with_y(lift * FLIGHT_VERTICAL_SPEED);
+            let lift = f32::from(movement.ascend) - f32::from(movement.descend);
+            let boost = if movement.sprint {
+                FLIGHT_SPRINT_MULTIPLIER
+            } else {
+                1.0
+            };
+            self.velocity =
+                (direction * FLIGHT_SPEED * boost).with_y(lift * FLIGHT_VERTICAL_SPEED * boost);
         } else {
             let speed = if movement.sprint {
                 SPRINT_SPEED
@@ -527,13 +545,44 @@ mod tests {
         assert!((player.feet.y - ceiling).abs() < 0.001);
 
         let down = Movement {
-            sprint: true,
+            descend: true,
             ..Movement::default()
         };
         for _ in 0..12 {
             player.step(&world, down, dt);
         }
         assert!((player.feet.y - (ceiling - 0.6)).abs() < 0.001);
+
+        let slow = player.feet;
+        for _ in 0..12 {
+            player.step(&world, Movement::default(), dt);
+        }
+        let hovered = player.feet;
+        for _ in 0..12 {
+            player.step(
+                &world,
+                Movement {
+                    sprint: true,
+                    ..Movement::default()
+                },
+                dt,
+            );
+        }
+        assert!((player.feet - slow).length() < 1e-4);
+        assert!((player.feet - hovered).length() < 1e-4);
+        let boosted = player.feet;
+        for _ in 0..12 {
+            player.step(
+                &world,
+                Movement {
+                    direction: Vec2::Y,
+                    sprint: true,
+                    ..Movement::default()
+                },
+                dt,
+            );
+        }
+        assert!((player.feet - boosted).length() > 0.5);
 
         player.toggle_flight();
         player.step(&world, Movement::default(), dt);

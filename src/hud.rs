@@ -6,9 +6,9 @@ use crate::{
     chat::Chat,
     inventory::{SLOT_COUNT, Slot},
     item::Item,
-    menu::{CharacterCreator, Credits, MainMenu, MenuAction, WorldCreator, WorldMenu},
+    menu::{CharacterCreator, Credits, MainMenu, MenuAction, NetworkMenu, WorldCreator, WorldMenu},
     scene::{GameMode, Terrain},
-    settings::{Action, Slider},
+    settings::{Action, Slider, WindowMode},
 };
 
 pub const EQUIPMENT_ROWS: usize = 4;
@@ -36,11 +36,12 @@ const CATALOG_SLOT_STEP: f32 = 140.0;
 const INVENTORY_SIDE_GAP: f32 = 12.0;
 const DEATH_WIDTH: f32 = 360.0;
 const DEATH_HEIGHT: f32 = 212.0;
-const MAIN_MENU_SIZE: Vec2 = Vec2::new(386.0, 340.0);
+const MAIN_MENU_SIZE: Vec2 = Vec2::new(386.0, 384.0);
 const CREDITS_SIZE: Vec2 = Vec2::new(530.0, 444.0);
 const CREATOR_SIZE: Vec2 = Vec2::new(650.0, 488.0);
 const WORLDS_SIZE: Vec2 = Vec2::new(600.0, 424.0);
-const WORLD_CREATOR_SIZE: Vec2 = Vec2::new(502.0, 360.0);
+const NETWORK_SIZE: Vec2 = Vec2::new(600.0, 424.0);
+const WORLD_CREATOR_SIZE: Vec2 = Vec2::new(502.0, 426.0);
 const SETTINGS_SIZE: Vec2 = Vec2::new(666.0, 496.0);
 
 #[derive(Default)]
@@ -97,6 +98,7 @@ pub enum Screen {
     Credits(Credits),
     Creator(CharacterCreator),
     Worlds(WorldMenu),
+    Network(NetworkMenu),
     WorldCreator(WorldCreator),
     Settings(SettingsMenu),
 }
@@ -113,7 +115,7 @@ impl Screen {
             Self::Menu(menu) => menu.in_game,
             Self::Credits(credits) => credits.menu.in_game,
             Self::Settings(settings) => settings.menu.in_game,
-            Self::Creator(_) | Self::Worlds(_) | Self::WorldCreator(_) => false,
+            Self::Creator(_) | Self::Worlds(_) | Self::Network(_) | Self::WorldCreator(_) => false,
             _ => true,
         }
     }
@@ -130,7 +132,7 @@ impl Screen {
             Self::Menu(menu) => !menu.in_game,
             Self::Credits(credits) => !credits.menu.in_game,
             Self::Settings(settings) => !settings.menu.in_game,
-            Self::Creator(_) | Self::Worlds(_) => true,
+            Self::Creator(_) | Self::Worlds(_) | Self::Network(_) => true,
             _ => false,
         }
     }
@@ -151,16 +153,18 @@ pub enum SettingsPage {
     Sound,
     Mouse,
     Keys,
+    Graphics,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 3] = [Self::Sound, Self::Mouse, Self::Keys];
+    pub const ALL: [Self; 4] = [Self::Sound, Self::Mouse, Self::Keys, Self::Graphics];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Sound => "Звук",
             Self::Mouse => "Мышь",
             Self::Keys => "Клавиши",
+            Self::Graphics => "Графика",
         }
     }
 
@@ -169,6 +173,7 @@ impl SettingsPage {
             Self::Sound => &Slider::SOUND,
             Self::Mouse => &[Slider::Sensitivity],
             Self::Keys => &[],
+            Self::Graphics => &[Slider::FpsLimit],
         }
     }
 }
@@ -248,6 +253,8 @@ pub struct HudLayout {
     pub creator_scale: f32,
     pub worlds: Rect,
     pub worlds_scale: f32,
+    pub network: Rect,
+    pub network_scale: f32,
     pub world_creator: Rect,
     pub world_creator_scale: f32,
     pub settings: Rect,
@@ -330,6 +337,7 @@ impl HudLayout {
         let (credits, credits_scale) = centered(CREDITS_SIZE);
         let (creator, creator_scale) = centered(CREATOR_SIZE);
         let (worlds, worlds_scale) = centered(WORLDS_SIZE);
+        let (network, network_scale) = centered(NETWORK_SIZE);
         let (world_creator, world_creator_scale) = centered(WORLD_CREATOR_SIZE);
         let (settings, settings_scale) = centered(SETTINGS_SIZE);
         let chat_scale = (scale_factor as f32)
@@ -361,6 +369,8 @@ impl HudLayout {
             creator_scale,
             worlds,
             worlds_scale,
+            network,
+            network_scale,
             world_creator,
             world_creator_scale,
             settings,
@@ -484,6 +494,16 @@ impl HudLayout {
             })
     }
 
+    /// The pause menu keeps the main-menu panel width but drops the row reserved for the
+    /// main-menu-only "Сетевая игра" button.
+    pub fn main_menu_panel(&self, in_game: bool) -> (Rect, f32) {
+        let (mut panel, scale) = self.main_menu;
+        if in_game {
+            panel.size.y -= 53.0 * scale;
+        }
+        (panel, scale)
+    }
+
     pub fn credits_area(&self) -> Rect {
         self.credits.part(
             28.0,
@@ -584,6 +604,32 @@ impl HudLayout {
             .part(414.0, 370.0, 162.0, 36.0, self.worlds_scale)
     }
 
+    pub fn network_row(&self, row: usize) -> Rect {
+        self.network.part(
+            24.0,
+            99.0 + 52.0 * row as f32,
+            552.0,
+            44.0,
+            self.network_scale,
+        )
+    }
+
+    pub fn network_row_at(&self, point: Vec2, menu: &NetworkMenu) -> Option<usize> {
+        (0..menu.visible_worlds().len())
+            .find(|&row| self.network_row(row).contains(point))
+            .map(|row| menu.page * NetworkMenu::PAGE_SIZE + row)
+    }
+
+    pub fn network_page_button(&self, step: isize) -> Rect {
+        let x = if step < 0 { 218.0 } else { 350.0 };
+        self.network.part(x, 308.0, 32.0, 28.0, self.network_scale)
+    }
+
+    pub fn network_back(&self) -> Rect {
+        self.network
+            .part(24.0, 370.0, 104.0, 36.0, self.network_scale)
+    }
+
     pub fn world_creator_name(&self) -> Rect {
         self.world_creator
             .part(24.0, 106.0, 454.0, 37.0, self.world_creator_scale)
@@ -592,7 +638,7 @@ impl HudLayout {
     pub fn world_creator_terrain(&self, terrain: Terrain) -> Rect {
         self.world_creator.part(
             24.0 + 232.0 * terrain as usize as f32,
-            187.0,
+            181.0,
             222.0,
             36.0,
             self.world_creator_scale,
@@ -602,7 +648,17 @@ impl HudLayout {
     pub fn world_creator_mode(&self, mode: GameMode) -> Rect {
         self.world_creator.part(
             24.0 + 232.0 * mode as usize as f32,
-            254.0,
+            249.0,
+            222.0,
+            36.0,
+            self.world_creator_scale,
+        )
+    }
+
+    pub fn world_creator_multiplayer(&self, enabled: bool) -> Rect {
+        self.world_creator.part(
+            24.0 + 232.0 * enabled as usize as f32,
+            317.0,
             222.0,
             36.0,
             self.world_creator_scale,
@@ -611,12 +667,12 @@ impl HudLayout {
 
     pub fn world_creator_back(&self) -> Rect {
         self.world_creator
-            .part(24.0, 308.0, 104.0, 37.0, self.world_creator_scale)
+            .part(24.0, 374.0, 104.0, 37.0, self.world_creator_scale)
     }
 
     pub fn world_creator_create(&self) -> Rect {
         self.world_creator
-            .part(320.0, 308.0, 158.0, 37.0, self.world_creator_scale)
+            .part(320.0, 374.0, 158.0, 37.0, self.world_creator_scale)
     }
 
     pub fn settings_rect(&self, x: f32, y: f32, width: f32, height: f32) -> Rect {
@@ -627,11 +683,19 @@ impl HudLayout {
     }
 
     pub fn settings_tab(&self, page: SettingsPage) -> Rect {
-        self.settings_rect(24.0 + page as usize as f32 * 208.0, 68.0, 202.0, 35.0)
+        self.settings_rect(24.0 + page as usize as f32 * 154.0, 68.0, 148.0, 35.0)
     }
 
     pub fn settings_back(&self) -> Rect {
         self.settings_rect(24.0, 448.0, 98.0, 30.0)
+    }
+
+    pub fn settings_window_mode(&self, mode: WindowMode) -> Rect {
+        self.settings_rect(28.0 + mode as usize as f32 * 204.0, 134.0, 196.0, 36.0)
+    }
+
+    pub fn settings_vsync(&self) -> Rect {
+        self.settings_rect(28.0, 184.0, 610.0, 40.0)
     }
 
     pub fn slider_row(&self, slider: Slider) -> Rect {
@@ -639,8 +703,14 @@ impl HudLayout {
             Slider::Master | Slider::Sensitivity => 0.0,
             Slider::Effects => 1.0,
             Slider::Ambience => 2.0,
+            Slider::FpsLimit => 0.0,
         };
-        self.settings_rect(28.0, 129.0 + 78.0 * index, 610.0, 64.0)
+        let top = if slider == Slider::FpsLimit {
+            236.0
+        } else {
+            129.0 + 78.0 * index
+        };
+        self.settings_rect(28.0, top, 610.0, 64.0)
     }
 
     pub fn slider_track(&self, slider: Slider) -> Rect {
@@ -652,13 +722,13 @@ impl HudLayout {
     }
 
     pub fn key_row(&self, action: Action) -> Rect {
-        let row = action as usize % 11;
-        let column = action as usize / 11;
+        let row = action as usize % 13;
+        let column = action as usize / 13;
         self.settings_rect(
             24.0 + column as f32 * 315.0,
-            115.0 + row as f32 * 27.0,
+            115.0 + row as f32 * 24.0,
             303.0,
-            24.0,
+            22.0,
         )
     }
 
@@ -675,6 +745,11 @@ impl HudLayout {
                 && Action::ALL
                     .into_iter()
                     .any(|action| self.key_row(action).contains(point))
+            || page == SettingsPage::Graphics
+                && (self.settings_vsync().contains(point)
+                    || WindowMode::ALL
+                        .into_iter()
+                        .any(|mode| self.settings_window_mode(mode).contains(point)))
     }
 
     pub fn hotbar_slot(&self, index: usize) -> Rect {
@@ -719,5 +794,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pause_menu_panel_has_no_spare_button_row() {
+        let layout = HudLayout::new(PhysicalSize::new(1120, 700), 1.0, false);
+        let (main_panel, _) = layout.main_menu;
+        let (pause_panel, _) = layout.main_menu_panel(true);
+        let last = layout.main_menu_button(3);
+        let bottom_margin =
+            pause_panel.origin.y + pause_panel.size.y - (last.origin.y + last.size.y);
+        assert!(pause_panel.size.y < main_panel.size.y);
+        assert!((bottom_margin - 33.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn graphics_controls_stay_inside_the_settings_panel() {
+        let layout = HudLayout::new(PhysicalSize::new(1120, 700), 1.0, false);
+        let panel = layout.settings;
+        let inside = |rect: Rect| {
+            rect.origin.cmpge(panel.origin).all()
+                && (rect.origin + rect.size)
+                    .cmple(panel.origin + panel.size)
+                    .all()
+        };
+        let tabs = SettingsPage::ALL.map(|page| layout.settings_tab(page));
+        assert!(tabs.into_iter().all(inside));
+        assert!(
+            tabs.windows(2)
+                .all(|pair| pair[0].origin.x + pair[0].size.x < pair[1].origin.x)
+        );
+        for mode in WindowMode::ALL {
+            assert!(inside(layout.settings_window_mode(mode)));
+        }
+        assert!(inside(layout.settings_vsync()));
+        let fps = layout.slider_row(Slider::FpsLimit);
+        assert!(inside(fps));
+        assert!(fps.origin.y + fps.size.y < layout.settings_back().origin.y);
     }
 }

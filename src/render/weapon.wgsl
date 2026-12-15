@@ -35,6 +35,15 @@ fn weapon_drop_vs(input: WeaponVertex) -> WeaponFragment {
     );
 }
 
+@group(2) @binding(0) var<uniform> remote_weapon_transform: RemoteTransform;
+
+@vertex
+fn weapon_remote_vs(input: WeaponVertex) -> WeaponFragment {
+    let position = remote_weapon_transform.transform * vec4(input.position, 1.0);
+    let normal = normalize((remote_weapon_transform.transform * vec4(input.normal, 0.0)).xyz);
+    return WeaponFragment(view.view_projection * position, position.xyz, normal, input.uv);
+}
+
 @fragment
 fn weapon_fs(input: WeaponFragment) -> @location(0) vec4<f32> {
     let raw = textureSample(weapon_diffuse, weapon_sampler, input.uv).rgb;

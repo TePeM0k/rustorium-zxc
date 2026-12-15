@@ -9,10 +9,10 @@ use crate::{
     hud::{DeathAction, Hud, HudLayout, InventoryDrag, Rect, Screen, SettingsMenu, SettingsPage},
     inventory::{Items, SLOT_COUNT, Slot, Stack},
     item::Item,
-    menu::{CharacterCreator, Credits, MainMenu, MenuAction, WorldCreator, WorldMenu},
+    menu::{CharacterCreator, Credits, MainMenu, MenuAction, NetworkMenu, WorldCreator, WorldMenu},
     player::{MAX_HEALTH, MAX_HUNGER, Vitals},
     scene::{GameMode, Terrain},
-    settings::{Action, Settings},
+    settings::{Action, Settings, WindowMode},
     text_input::TextInput,
     voxel::Block,
 };
@@ -174,6 +174,7 @@ impl HudOverlay {
                 Screen::Credits(credits) => canvas.credits(hud, layout, *credits, frame.now),
                 Screen::Creator(creator) => canvas.creator(hud, layout, creator),
                 Screen::Worlds(menu) => canvas.worlds(hud, layout, menu),
+                Screen::Network(menu) => canvas.network(hud, layout, menu),
                 Screen::WorldCreator(creator) => canvas.world_creator(hud, layout, creator),
                 Screen::Settings(menu) => canvas.settings(hud, layout, menu, frame.settings),
                 Screen::Inventory(inventory) => {
@@ -501,7 +502,7 @@ impl Canvas<'_> {
     }
 
     fn main_menu(&mut self, hud: &Hud, layout: &HudLayout, menu: MainMenu) {
-        let (panel, s) = layout.main_menu;
+        let (panel, s) = layout.main_menu_panel(menu.in_game);
         if menu.in_game {
             self.dim();
         }
@@ -744,6 +745,120 @@ impl Canvas<'_> {
         );
     }
 
+    fn network(&mut self, hud: &Hud, layout: &HudLayout, menu: &NetworkMenu) {
+        let panel = layout.network;
+        let s = layout.network_scale;
+        let hovered = |rect: Rect| hud.cursor.is_some_and(|point| rect.contains(point));
+        self.panel(panel, s);
+        self.text(
+            "Сетевая игра",
+            panel.origin + vec2(24.0, 46.0) * s,
+            1.95 * s,
+            INK,
+        );
+        self.text(
+            "Миры с мультиплеером, запущенные в локальной сети",
+            panel.origin + vec2(24.0, 71.0) * s,
+            0.9 * s,
+            SECONDARY,
+        );
+        self.fill(
+            Rect {
+                origin: panel.origin + vec2(24.0, 85.0) * s,
+                size: vec2(panel.size.x - 48.0 * s, s),
+            },
+            0.0,
+            0x5c4b38,
+        );
+
+        for (row, world) in menu.visible_worlds().iter().enumerate() {
+            let button = layout.network_row(row);
+            let selected = menu.selected == Some(menu.page * NetworkMenu::PAGE_SIZE + row);
+            self.slot(button, s, selected, hovered(button));
+            self.text(
+                &world.settings.name,
+                button.origin + vec2(13.0, 17.0) * s,
+                1.04 * s,
+                INK,
+            );
+            self.text(
+                &format!(
+                    "{} · {} · игроков: {}/{}",
+                    world.settings.terrain.label(),
+                    world.settings.mode.label(),
+                    world.players,
+                    world.max_players
+                ),
+                button.origin + vec2(13.0, 34.0) * s,
+                0.81 * s,
+                SECONDARY,
+            );
+            self.centered_text(
+                ">",
+                vec2(
+                    button.origin.x + button.size.x - 21.0 * s,
+                    button.center().y,
+                ),
+                1.14 * s,
+                BRASS,
+            );
+        }
+        if menu.worlds.is_empty() {
+            let message = if menu.connecting {
+                "Подключение к миру..."
+            } else {
+                "Поиск миров в локальной сети..."
+            };
+            self.centered_text(
+                message,
+                vec2(panel.center().x, panel.origin.y + 208.0 * s),
+                s,
+                SECONDARY,
+            );
+        }
+        if menu.page_count() > 1 {
+            for (step, symbol) in [(-1, "<"), (1, ">")] {
+                let button = layout.network_page_button(step);
+                let enabled = menu.page_in_direction(step).is_some();
+                self.slot(button, s, false, enabled && hovered(button));
+                self.centered_text(
+                    symbol,
+                    button.center(),
+                    s,
+                    if enabled { INK } else { SECONDARY },
+                );
+            }
+            self.centered_text(
+                &format!("{} / {}", menu.page + 1, menu.page_count()),
+                vec2(panel.center().x, layout.network_page_button(-1).center().y),
+                0.88 * s,
+                SECONDARY,
+            );
+        }
+        if menu.connecting {
+            self.text(
+                "Подключение к миру...",
+                panel.origin + vec2(24.0, 355.0) * s,
+                0.88 * s,
+                SECONDARY,
+            );
+        } else if let Some(error) = &menu.error {
+            self.text(error, panel.origin + vec2(24.0, 355.0) * s, 0.88 * s, ERROR);
+        }
+        self.menu_button(layout.network_back(), s, "Назад", false, hud);
+        let hint = "Список обновляется автоматически";
+        let hint_scale = 0.82 * s;
+        self.text(
+            hint,
+            vec2(
+                panel.origin.x + panel.size.x - 24.0 * s - self.text_width(hint) * hint_scale,
+                panel.origin.y + 392.0 * s,
+            ),
+            hint_scale,
+            SECONDARY,
+        );
+    }
+
     fn world_creator(&mut self, hud: &Hud, layout: &HudLayout, creator: &WorldCreator) {
         let panel = layout.world_creator;
         let s = layout.world_creator_scale;
@@ -771,7 +886,7 @@ impl Canvas<'_> {
             field.size.x / s - 24.0,
             "Введите название",
         );
-        self.text("Местность", point(24.0, 178.0), s, INK);
+        self.text("Местность", point(24.0, 172.0), s, INK);
         for option in Terrain::ALL {
             self.menu_button(
                 layout.world_creator_terrain(option),
@@ -781,13 +896,23 @@ impl Canvas<'_> {
                 hud,
             );
         }
-        self.text("Режим игры", point(24.0, 245.0), s, INK);
+        self.text("Режим игры", point(24.0, 240.0), s, INK);
         for option in GameMode::ALL {
             self.menu_button(
                 layout.world_creator_mode(option),
                 s,
                 option.label(),
                 creator.mode == option,
+                hud,
+            );
+        }
+        self.text("Сетевая игра", point(24.0, 308.0), s, INK);
+        for (enabled, label) in [(false, "Выключена"), (true, "Включена")] {
+            self.menu_button(
+                layout.world_creator_multiplayer(enabled),
+                s,
+                label,
+                creator.multiplayer == enabled,
                 hud,
             );
         }
@@ -803,7 +928,7 @@ impl Canvas<'_> {
             if enabled { INK } else { SECONDARY },
         );
         if let Some(error) = creator.error {
-            self.text(error, point(140.0, 331.0), 0.81 * s, ERROR);
+            self.text(error, point(24.0, 360.0), 0.78 * s, ERROR);
         }
     }
 
@@ -868,7 +993,7 @@ impl Canvas<'_> {
             let track = layout.slider_track(slider);
             let baseline = row.origin + vec2(18.0, 24.0) * s;
             self.text(slider.label(), baseline, 1.04 * s, INK);
-            let value = format!("{}%", settings.value(slider));
+            let value = slider.format_value(settings.value(slider));
             self.text(
                 &value,
                 vec2(
@@ -895,6 +1020,29 @@ impl Canvas<'_> {
                 size: vec2(10.0, 14.0) * s,
             };
             self.fill(knob, 3.0 * s, 0xe9c896);
+        }
+        if menu.page == SettingsPage::Graphics {
+            self.text(
+                "Вариант окна",
+                layout.settings.origin + vec2(28.0, 114.0) * s,
+                1.04 * s,
+                INK,
+            );
+            for mode in WindowMode::ALL {
+                let button = layout.settings_window_mode(mode);
+                self.slot(button, s, settings.window_mode == mode, hovered(button));
+                self.centered_text(mode.label(), button.center(), 1.0 * s, INK);
+            }
+            let vsync = layout.settings_vsync();
+            self.slot(vsync, s, settings.vsync, hovered(vsync));
+            self.text("V-Sync", vsync.origin + vec2(18.0, 25.0) * s, 1.04 * s, INK);
+            let caption = if settings.vsync {
+                "Включена"
+            } else {
+                "Выключена"
+            };
+            let x = vsync.origin.x + vsync.size.x - 18.0 * s - self.text_width(caption) * s;
+            self.text(caption, vec2(x, vsync.origin.y + 25.0 * s), s, INK);
         }
         if menu.page == SettingsPage::Keys {
             for action in Action::ALL {

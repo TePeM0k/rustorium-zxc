@@ -34,6 +34,22 @@ fn held_vs(input: WorldVertex) -> WorldFragment {
     );
 }
 
+struct RemoteTransform {
+    transform: mat4x4<f32>,
+}
+
+@group(1) @binding(0) var<uniform> remote_transform: RemoteTransform;
+
+@vertex
+fn held_remote_vs(input: WorldVertex) -> WorldFragment {
+    let position = remote_transform.transform * vec4(input.position, 1.0);
+    let normal = normalize((remote_transform.transform * vec4(input.normal, 0.0)).xyz);
+    return WorldFragment(
+        view.view_projection * position,
+        position.xyz, normal, input.uv, input.light, input.material,
+    );
+}
+
 fn block_color(material: u32, pixel: vec2<i32>, cell: vec3<i32>) -> vec3<f32> {
     let speckle = grain(cell * 11 + vec3(pixel, 21));
     let cluster = grain(cell * 7 + vec3(pixel / 4, 33));

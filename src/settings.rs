@@ -229,6 +229,7 @@ actions! {
     Zoom: "Плавный зум" => Key(KeyC),
     Spawn: "Вернуться на старт" => Key(KeyR),
     Debug: "Отладка" => Key(F3),
+    Descend: "Спуск в полёте" => Key(ControlLeft),
     Slot1: "Слот 1" => Key(Digit1),
     Slot2: "Слот 2" => Key(Digit2),
     Slot3: "Слот 3" => Key(Digit3),
@@ -279,14 +280,16 @@ pub enum Slider {
     Effects,
     Ambience,
     Sensitivity,
+    FpsLimit,
 }
 
 impl Slider {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Master,
         Self::Effects,
         Self::Ambience,
         Self::Sensitivity,
+        Self::FpsLimit,
     ];
 
     pub const SOUND: [Self; 3] = [Self::Master, Self::Effects, Self::Ambience];
@@ -297,14 +300,56 @@ impl Slider {
             Self::Effects => "Звуковые эффекты",
             Self::Ambience => "Звуки окружения",
             Self::Sensitivity => "Чувствительность мыши",
+            Self::FpsLimit => "Лимит FPS",
+        }
+    }
+
+    pub fn format_value(self, value: u16) -> String {
+        match self {
+            Self::FpsLimit if value == 0 => "Без ограничения".into(),
+            Self::FpsLimit => format!("{value} FPS"),
+            _ => format!("{value}%"),
         }
     }
 
     fn range(self) -> (u16, u16) {
         match self {
             Self::Sensitivity => (20, 250),
+            Self::FpsLimit => (0, 300),
             _ => (0, 100),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowMode {
+    Fullscreen,
+    #[default]
+    Windowed,
+    Borderless,
+}
+
+impl WindowMode {
+    pub const ALL: [Self; 3] = [Self::Fullscreen, Self::Windowed, Self::Borderless];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fullscreen => "Полноэкранный",
+            Self::Windowed => "Оконный",
+            Self::Borderless => "Окно без рамки",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Fullscreen => "Fullscreen",
+            Self::Windowed => "Windowed",
+            Self::Borderless => "Borderless",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.id() == value)
     }
 }
 
@@ -316,13 +361,20 @@ pub struct Volume {
 
 pub struct Settings {
     values: [u16; Slider::ALL.len()],
+    pub window_mode: WindowMode,
+    pub vsync: bool,
     pub bindings: Bindings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            values: [100; Slider::ALL.len()],
+            values: Slider::ALL.map(|slider| match slider {
+                Slider::FpsLimit => 0,
+                _ => 100,
+            }),
+            window_mode: WindowMode::default(),
+            vsync: true,
             bindings: Bindings::default(),
         }
     }
@@ -358,6 +410,8 @@ impl Settings {
         for slider in Slider::ALL {
             contents.push_str(&format!("{slider:?}={}\n", self.value(slider)));
         }
+        contents.push_str(&format!("WindowMode={}\n", self.window_mode.id()));
+        contents.push_str(&format!("VSync={}\n", self.vsync));
         for action in Action::ALL {
             let button = self.bindings.button(action);
             contents.push_str(&format!("{}={}\n", action.id(), button.code()));
@@ -376,6 +430,12 @@ impl Settings {
                     let (min, max) = slider.range();
                     settings.values[slider as usize] = value.clamp(min, max);
                 }
+            } else if id == "WindowMode" {
+                if let Some(mode) = WindowMode::parse(value) {
+                    settings.window_mode = mode;
+                }
+            } else if id == "VSync" {
+                settings.vsync = value != "false";
             } else if let Some(action) = Action::ALL.into_iter().find(|&action| action.id() == id)
                 && let Some(button) = Button::parse(value)
             {
@@ -411,6 +471,10 @@ impl Settings {
     pub fn sensitivity(&self) -> f32 {
         f32::from(self.value(Slider::Sensitivity)) * 0.01
     }
+
+    pub fn fps_limit(&self) -> u16 {
+        self.value(Slider::FpsLimit)
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -443,6 +507,9 @@ mod tests {
             .assign(Action::Inventory, Mouse(MouseButton::Other(7)));
         settings.set_fraction(Slider::Master, 0.60);
         settings.set_fraction(Slider::Sensitivity, 0.65);
+        settings.set_fraction(Slider::FpsLimit, 0.48);
+        settings.window_mode = WindowMode::Borderless;
+        settings.vsync = false;
 
         let restored = Settings::decode(&settings.encode());
         assert_eq!(restored.bindings.button(Action::Zoom), Key(KeyC));
@@ -466,5 +533,19 @@ mod tests {
             restored.value(Slider::Sensitivity),
             settings.value(Slider::Sensitivity)
         );
+        assert_eq!(restored.window_mode, WindowMode::Borderless);
+        assert!(!restored.vsync);
+        assert_eq!(restored.fps_limit(), 144);
+        assert_eq!(Slider::FpsLimit.format_value(0), "Без ограничения");
+        assert_eq!(Slider::FpsLimit.format_value(144), "144 FPS");
+    }
+
+    #[test]
+    fn graphics_defaults_keep_windowed_output_with_vsync() {
+        let settings = Settings::default();
+        assert_eq!(settings.window_mode, WindowMode::Windowed);
+        assert!(settings.vsync);
+        assert_eq!(settings.fps_limit(), 0);
+        assert_eq!(Slider::FpsLimit.range(), (0, 300));
     }
 }
