@@ -9,11 +9,17 @@ struct View {
     highlight: vec4<f32>,
     held_transform: mat4x4<f32>,
     weapon_transform: mat4x4<f32>,
+    time: vec4<f32>,
+    cloud: vec4<f32>,
+    sun_view_projection: mat4x4<f32>,
+    shadow: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(1) var menu_background: texture_2d<f32>;
 @group(1) @binding(2) var menu_sampler: sampler;
+@group(1) @binding(3) var cloud_noise_tex: texture_2d<f32>;
+@group(1) @binding(4) var cloud_noise_sampler: sampler;
 
 const SUN: vec3<f32> = vec3(-0.420, 0.320, -0.849);
 const HORIZON: vec3<f32> = vec3(0.77, 0.89, 0.92);
@@ -51,6 +57,13 @@ fn fullscreen_vs(@builtin(vertex_index) vertex_index: u32) -> ScreenVertex {
     return ScreenVertex(vec4(point, 0.999, 1.0), point);
 }
 
+@vertex
+fn sky_vs(@builtin(vertex_index) vertex_index: u32) -> ScreenVertex {
+    let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    let point = points[vertex_index];
+    return ScreenVertex(vec4(point, 1.0, 1.0), point);
+}
+
 @fragment
 fn menu_background_fs(input: ScreenVertex) -> @location(0) vec4<f32> {
     let image = vec2<f32>(textureDimensions(menu_background));
@@ -59,6 +72,167 @@ fn menu_background_fs(input: ScreenVertex) -> @location(0) vec4<f32> {
     let visible = window / (image * scale);
     let uv = vec2(0.5) + input.ndc * vec2(0.5, -0.5) * visible;
     return textureSample(menu_background, menu_sampler, uv);
+}
+
+// A single fixed cloud deck in world space: its altitude never changes and it does not follow
+// the camera, so walking or flying gives real parallax. It drifts horizontally with the wind.
+const CLOUD_BASE: f32 = 42.0;
+const CLOUD_TOP: f32 = 64.0;
+const CLOUD_WIND: vec2<f32> = vec2(2.6, 1.1);
+// Tileable multi-octave noise texture: 32 lattice cells per tile.
+const CLOUD_NOISE_TILE: f32 = 32.0;
+
+// view.cloud = (time, draw distance, coverage 0..1, quality 0/1/2, -1 when disabled).
+
+fn dither(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+fn cloud_noise(p: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(cloud_noise_tex, cloud_noise_sampler, p * (1.0 / CLOUD_NOISE_TILE), 0.0);
+}
+
+// Flat, dense base with a billowing, wispy top.
+fn cloud_vertical(height: f32) -> f32 {
+    return smoothstep(0.0, 0.10, height) * (1.0 - smoothstep(0.32, 1.0, height));
+}
+
+fn cloud_threshold() -> f32 {
+    // 0% leaves only rare wisps, 100% fills most of the deck; 50% is the balanced default.
+    return mix(0.80, 0.08, view.cloud.z);
+}
+
+fn cloud_coords(local: vec3<f32>) -> vec2<f32> {
+    // Slight shear with altitude makes the cloud columns lean instead of extruding straight up.
+    var p = local.xz * 0.022 + vec2(local.y * 0.016, -local.y * 0.010);
+    // Slow internal churn layered on top of the horizontal wind drift.
+    p += vec2(view.cloud.x * 0.007, view.cloud.x * 0.002);
+    return p;
+}
+
+// Cheap density for the sun shadow march: base shape only (no domain warp or erosion).
+fn cloud_density_cheap(world: vec3<f32>) -> f32 {
+    let drift = vec3<f32>(CLOUD_WIND.x, 0.0, CLOUD_WIND.y) * view.cloud.x;
+    let local = world - drift;
+    let height = (local.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
+    if height <= 0.0 || height >= 1.0 {
+        return 0.0;
+    }
+    let n = cloud_noise(cloud_coords(local));
+    let base = 0.55 * n.x + 0.28 * n.y + 0.17 * n.z;
+    let billow = smoothstep(0.30, 0.72, base);
+    let inside = billow * cloud_vertical(height) - cloud_threshold();
+    return clamp(inside * 4.2, 0.0, 1.0);
+}
+
+fn cloud_density(world: vec3<f32>) -> f32 {
+    let quality = view.cloud.w;
+    let drift = vec3<f32>(CLOUD_WIND.x, 0.0, CLOUD_WIND.y) * view.cloud.x;
+    let local = world - drift;
+    let height = (local.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
+    if height <= 0.0 || height >= 1.0 {
+        return 0.0;
+    }
+    let vertical = cloud_vertical(height);
+    var p = cloud_coords(local);
+    if quality > 0.5 {
+        let warp = cloud_noise(p * 0.62 + vec2(3.1, 7.4)).xy - vec2(0.5);
+        p += warp * 0.28;
+    }
+    let n = cloud_noise(p);
+    var base = 0.65 * n.x + 0.35 * n.y;
+    if quality > 0.5 {
+        base = 0.55 * n.x + 0.28 * n.y + 0.17 * n.z;
+    }
+    let billow = smoothstep(0.30, 0.72, base);
+    let inside = billow * vertical - cloud_threshold();
+    if inside <= 0.0 {
+        return 0.0;
+    }
+    var erosion = 0.0;
+    if quality > 0.5 {
+        let d = cloud_noise(p * 6.1 + vec2(5.4, 11.2));
+        let detail = 0.65 * d.x + 0.35 * d.y;
+        erosion = (1.0 - detail) * 0.22;
+        if quality > 1.5 {
+            let fine = cloud_noise(p * 12.7 + vec2(1.9, 7.3));
+            erosion += (1.0 - (0.65 * fine.x + 0.35 * fine.y)) * 0.08;
+        }
+    }
+    return clamp((inside - erosion) * 4.2, 0.0, 1.0);
+}
+
+fn clouds(origin: vec3<f32>, ray: vec3<f32>, jitter: f32, base_sky: vec3<f32>) -> vec3<f32> {
+    if abs(ray.y) < 0.0001 {
+        return base_sky;
+    }
+    let far = view.cloud.y;
+    let a = (CLOUD_BASE - origin.y) / ray.y;
+    let b = (CLOUD_TOP - origin.y) / ray.y;
+    let start = max(min(a, b), 0.0);
+    let end = min(max(a, b), far);
+    if end <= start {
+        return base_sky;
+    }
+    let quality = view.cloud.w;
+    var steps = 14;
+    var shadow_steps = 1;
+    if quality > 0.5 {
+        steps = 20;
+        shadow_steps = 2;
+    }
+    if quality > 1.5 {
+        steps = 30;
+        shadow_steps = 3;
+    }
+    let step_length = (end - start) / f32(steps);
+    var t = start + step_length * jitter;
+    var transmittance = 1.0;
+    var scattered = vec3<f32>(0.0);
+    let sun = normalize(SUN);
+    let silver = pow(max(dot(ray, sun), 0.0), 8.0);
+    let fade_start = far * 0.62;
+    for (var i = 0; i < steps; i += 1) {
+        if t > end || transmittance < 0.02 {
+            break;
+        }
+        let position = origin + ray * t;
+        let density = cloud_density(position);
+        if density > 0.004 {
+            // Short secondary march toward the sun for self-shadowing.
+            var optical = 0.0;
+            // Distant clouds are small on screen, so keep their shadowing cheap.
+            var shadow_count = shadow_steps;
+            if t > fade_start {
+                shadow_count = 1;
+            }
+            for (var j = 0; j < shadow_steps; j += 1) {
+                if j >= shadow_count {
+                    break;
+                }
+                let sample_position = position + sun * (3.2 * f32(j + 1));
+                optical += cloud_density_cheap(sample_position);
+            }
+            let light = exp(-optical * 0.55);
+            let ambient = 0.38 + 0.62 * exp(-density * 0.6);
+            let shaded = vec3(0.45, 0.54, 0.70);
+            let lit = vec3(1.0, 0.99, 0.95);
+            let color = mix(shaded, lit, light * ambient)
+                + vec3(1.0, 0.86, 0.64) * silver * light * 0.45;
+            let distance_fade = 1.0 - smoothstep(fade_start, far, t);
+            let alpha = (1.0 - exp(-density * step_length * 0.16)) * distance_fade;
+            scattered += color * (alpha * transmittance);
+            transmittance *= 1.0 - alpha;
+        }
+        t += step_length;
+    }
+    let coverage = 1.0 - transmittance;
+    if coverage <= 0.0001 {
+        return base_sky;
+    }
+    let horizon_fade = smoothstep(0.0, 0.12, abs(ray.y));
+    let cloud_color = scattered / coverage;
+    return mix(base_sky, cloud_color, coverage * horizon_fade);
 }
 
 @fragment
@@ -70,22 +244,10 @@ fn sky_fs(input: ScreenVertex) -> @location(0) vec4<f32> {
     sky = mix(sky, vec3(1.0, 0.89, 0.64), (1.0 - smoothstep(0.04, 0.28, sun_distance)) * 0.35);
     sky = mix(sky, vec3(1.0, 0.98, 0.80), 1.0 - smoothstep(0.036, 0.045, sun_distance));
 
-    if ray.y > 0.028 {
-        // Project onto a plane, then quantize to give the clouds block-shaped edges.
-        let cloud_position = view.eye.xz + ray.xz * (32.0 - view.eye.y) / ray.y;
-        let tile = floor(cloud_position * 0.5);
-        let grid = vec2(18.0, 13.0);
-        let cell = floor(tile / grid);
-        let seed = vec2<i32>(cell);
-        let center = vec2(8.0 + floor(grain(vec3(seed, 25)) * 3.0), 5.0 + floor(grain(vec3(seed, 36)) * 3.0));
-        let local = tile - cell * grid - center;
-        let band = abs(local.x) <= 4.0 && abs(local.y) <= 1.0;
-        let tuft = abs(local.x + 1.0) <= 2.0 && local.y <= 2.0 && local.y >= 0.0;
-        let tail = abs(local.x - 4.0) <= 2.0 && local.y == -1.0;
-        let cloud = select(vec3(0.83, 0.91, 0.93), vec3(0.99, 0.985, 0.94), local.y > -1.0);
-        if band || tuft || tail {
-            sky = mix(sky, cloud, smoothstep(0.028, 0.24, ray.y) * 0.94);
-        }
+    if view.cloud.w >= 0.0 {
+        // Per-pixel jitter spreads the march samples so few steps do not band.
+        let jitter = dither(input.clip.xy);
+        sky = clouds(view.eye.xyz, ray, jitter, sky);
     }
     return output_color(linear_rgb(sky));
 }

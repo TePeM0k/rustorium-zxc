@@ -163,8 +163,12 @@ impl ApplicationHandler for App {
         if game.occluded {
             return;
         }
+        // The volumetric clouds drift with the wind, so any screen that shows the sky
+        // (gameplay, pause, inventory, death) needs continuous redraws even when paused.
+        let sky_visible = !game.hud.screen.shows_menu_background();
         let animating = game.world_running()
             || game.net.is_some()
+            || sky_visible
             || matches!(game.hud.screen, Screen::Credits(_) | Screen::Network(_))
             || game.feedback.is_animating(game.last_frame);
         let now = Instant::now();
@@ -1424,6 +1428,14 @@ impl Game {
         } else if menu.page == SettingsPage::Graphics && layout.settings_vsync().contains(point) {
             self.settings.vsync = !self.settings.vsync;
             self.renderer.set_vsync(self.settings.vsync);
+            self.save_settings();
+        } else if menu.page == SettingsPage::Graphics && layout.settings_clouds().contains(point) {
+            self.settings.clouds = !self.settings.clouds;
+            self.save_settings();
+        } else if menu.page == SettingsPage::Graphics
+            && layout.settings_player_shadows().contains(point)
+        {
+            self.settings.player_shadows = !self.settings.player_shadows;
             self.save_settings();
         } else if menu.page == SettingsPage::Keys {
             menu.binding = Action::ALL

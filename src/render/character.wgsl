@@ -28,6 +28,12 @@ fn character_vs(input: CharacterVertex) -> CharacterFragment {
     return CharacterFragment(view.view_projection * position, position.xyz, normal, input.position, input.color);
 }
 
+@vertex
+fn character_shadow_vs(input: CharacterVertex) -> @builtin(position) vec4<f32> {
+    let joint = character.joints[input.joint];
+    return view.sun_view_projection * (joint * vec4(input.position, 1.0));
+}
+
 @fragment
 fn character_fs(input: CharacterFragment) -> @location(0) vec4<f32> {
     // Quantize in joint space so the pixel detail stays attached to the mesh during animation.

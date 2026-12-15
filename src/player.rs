@@ -64,6 +64,8 @@ impl Default for Vitals {
 pub struct PlayerView {
     pub camera: Camera,
     pub joints: JointTransforms,
+    /// World-space body pose used for the player's shadow, even in first person.
+    pub shadow_joints: JointTransforms,
     pub position: Vec3,
     pub first_person: bool,
     pub vitals: Vitals,
@@ -187,8 +189,9 @@ impl Player {
             }
             _ => perspective.orbit_camera(world, focus, self.yaw, self.pitch),
         };
+        let shadow_joints = pose.body(feet, self.yaw, self.pitch, hands);
         let joints = if orbit.is_some() {
-            pose.body(feet, self.yaw, self.pitch, hands)
+            shadow_joints
         } else {
             pose.hands(camera, aspect, hands)
         };
@@ -202,6 +205,7 @@ impl Player {
             held_item: hands.item,
             held_transform: hands.item_transform(&joints, first_person),
             joints,
+            shadow_joints,
             position: self.feet,
             first_person,
             vitals: self.vitals,

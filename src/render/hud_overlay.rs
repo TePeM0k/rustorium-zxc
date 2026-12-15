@@ -991,7 +991,7 @@ impl Canvas<'_> {
             let row = layout.slider_row(slider);
             self.slot(row, s, menu.slider == Some(slider), hovered(row));
             let track = layout.slider_track(slider);
-            let baseline = row.origin + vec2(18.0, 24.0) * s;
+            let baseline = row.origin + vec2(18.0, if slider.compact() { 18.0 } else { 24.0 }) * s;
             self.text(slider.label(), baseline, 1.04 * s, INK);
             let value = slider.format_value(settings.value(slider));
             self.text(
@@ -1024,7 +1024,7 @@ impl Canvas<'_> {
         if menu.page == SettingsPage::Graphics {
             self.text(
                 "Вариант окна",
-                layout.settings.origin + vec2(28.0, 114.0) * s,
+                layout.settings.origin + vec2(28.0, 111.0) * s,
                 1.04 * s,
                 INK,
             );
@@ -1033,16 +1033,43 @@ impl Canvas<'_> {
                 self.slot(button, s, settings.window_mode == mode, hovered(button));
                 self.centered_text(mode.label(), button.center(), 1.0 * s, INK);
             }
-            let vsync = layout.settings_vsync();
-            self.slot(vsync, s, settings.vsync, hovered(vsync));
-            self.text("V-Sync", vsync.origin + vec2(18.0, 25.0) * s, 1.04 * s, INK);
-            let caption = if settings.vsync {
-                "Включена"
-            } else {
-                "Выключена"
-            };
-            let x = vsync.origin.x + vsync.size.x - 18.0 * s - self.text_width(caption) * s;
-            self.text(caption, vec2(x, vsync.origin.y + 25.0 * s), s, INK);
+            for (rect, label, active, caption) in [
+                (
+                    layout.settings_vsync(),
+                    "V-Sync",
+                    settings.vsync,
+                    if settings.vsync {
+                        "Включена"
+                    } else {
+                        "Выключена"
+                    },
+                ),
+                (
+                    layout.settings_clouds(),
+                    "Облака",
+                    settings.clouds,
+                    if settings.clouds {
+                        "Включены"
+                    } else {
+                        "Выключены"
+                    },
+                ),
+                (
+                    layout.settings_player_shadows(),
+                    "Тени игроков",
+                    settings.player_shadows,
+                    if settings.player_shadows {
+                        "Вкл"
+                    } else {
+                        "Выкл"
+                    },
+                ),
+            ] {
+                self.slot(rect, s, active, hovered(rect));
+                self.text(label, rect.origin + vec2(16.0, 22.0) * s, 1.0 * s, INK);
+                let x = rect.origin.x + rect.size.x - 16.0 * s - self.text_width(caption) * s;
+                self.text(caption, vec2(x, rect.origin.y + 22.0 * s), s, INK);
+            }
         }
         if menu.page == SettingsPage::Keys {
             for action in Action::ALL {

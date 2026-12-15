@@ -21,6 +21,7 @@ use crate::{
     inventory::Items,
     item::Item,
     player::PlayerView,
+    scene::WORLD_SIZE,
     settings::Settings,
     voxel::{Mesh, Vertex},
 };
@@ -64,6 +65,7 @@ impl FromStr for Backend {
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32, 4 => Uint32
 ];
@@ -94,15 +96,28 @@ struct ViewUniform {
     highlight: [f32; 4],
     held_transform: [[f32; 4]; 4],
     weapon_transform: [[f32; 4]; 4],
+    time: [f32; 4],
+    cloud: [f32; 4],
+    sun_view_projection: [[f32; 4]; 4],
+    shadow: [f32; 4],
 }
 
 impl ViewUniform {
-    fn new(frame: &Frame<'_>, config: &wgpu::SurfaceConfiguration) -> Self {
+    fn new(frame: &Frame<'_>, config: &wgpu::SurfaceConfiguration, time: f32) -> Self {
         let camera = frame.player.camera;
         let (width, height) = (config.width as f32, config.height as f32);
         let aspect = width / height;
         let scale = (frame.player.fov_y * 0.5).tan();
         let (forward, right, up) = camera.basis();
+        let cloud_quality = if frame.settings.clouds {
+            frame.settings.cloud_quality()
+        } else {
+            -1.0
+        };
+        let shadow_quality = frame.settings.shadow_quality();
+        let player_shadows =
+            frame.hud.screen.in_game() && frame.settings.player_shadows && shadow_quality > 0;
+        let (sun_view_projection, shadow_range) = sun_view_projection(WORLD_SIZE.as_vec3());
         Self {
             view_projection: camera
                 .view_projection_fov(aspect, frame.player.fov_y)
@@ -118,6 +133,20 @@ impl ViewUniform {
                 .map_or([0.0; 4], |cell| cell.as_vec3().extend(1.0).to_array()),
             held_transform: frame.player.held_transform.to_cols_array_2d(),
             weapon_transform: frame.player.weapon_transform.to_cols_array_2d(),
+            time: [time, 0.0, 0.0, 0.0],
+            cloud: [
+                time,
+                frame.settings.cloud_distance(),
+                frame.settings.cloud_amount(),
+                cloud_quality,
+            ],
+            sun_view_projection: sun_view_projection.to_cols_array_2d(),
+            shadow: [
+                f32::from(shadow_quality),
+                shadow_resolution(shadow_quality) as f32,
+                shadow_range,
+                if player_shadows { 1.0 } else { 0.0 },
+            ],
         }
     }
 
@@ -146,8 +175,61 @@ impl ViewUniform {
             highlight: [0.0; 4],
             held_transform: Mat4::IDENTITY.to_cols_array_2d(),
             weapon_transform: Mat4::IDENTITY.to_cols_array_2d(),
+            time: [0.0; 4],
+            cloud: [0.0; 4],
+            sun_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+            shadow: [0.0; 4],
         }
     }
+}
+
+fn sun_direction() -> Vec3 {
+    vec3(-0.420, 0.320, -0.849).normalize()
+}
+
+fn shadow_resolution(quality: u16) -> u32 {
+    match quality {
+        0 => 1,
+        1 => 1024,
+        2 => 2048,
+        _ => 4096,
+    }
+}
+
+/// Fits an orthographic sun camera tightly around the whole voxel world.
+fn sun_view_projection(size: Vec3) -> (Mat4, f32) {
+    let sun = sun_direction();
+    let center = size * 0.5;
+    let view = Mat4::look_at_rh(center + sun * 160.0, center, Vec3::Y);
+    let corners = [
+        vec3(0.0, 0.0, 0.0),
+        vec3(size.x, 0.0, 0.0),
+        vec3(0.0, size.y, 0.0),
+        vec3(size.x, size.y, 0.0),
+        vec3(0.0, 0.0, size.z),
+        vec3(size.x, 0.0, size.z),
+        vec3(0.0, size.y, size.z),
+        vec3(size.x, size.y, size.z),
+    ];
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for corner in corners {
+        let point = view.transform_point3(corner);
+        min = min.min(point);
+        max = max.max(point);
+    }
+    let padding = 1.0;
+    let near = (-max.z - padding).max(0.05);
+    let far = -min.z + padding;
+    let projection = Mat4::orthographic_rh(
+        min.x - padding,
+        max.x + padding,
+        min.y - padding,
+        max.y + padding,
+        near,
+        far,
+    );
+    (projection * view, far - near)
 }
 
 struct MeshBuffers {
@@ -242,8 +324,17 @@ pub struct Renderer {
     adapter_info: wgpu::AdapterInfo,
     config: wgpu::SurfaceConfiguration,
     depth: wgpu::TextureView,
+    shadow_layout: wgpu::BindGroupLayout,
+    shadow_pipeline: wgpu::RenderPipeline,
+    character_shadow_pipeline: wgpu::RenderPipeline,
+    shadow_map: wgpu::TextureView,
+    player_shadow_map: wgpu::TextureView,
+    shadow_binding: wgpu::BindGroup,
+    shadow_size: u32,
+    shadow_valid: bool,
     menu_background: wgpu::RenderPipeline,
     menu_background_texture: wgpu::BindGroup,
+    cloud_noise: wgpu::BindGroup,
     sky: wgpu::RenderPipeline,
     world: wgpu::RenderPipeline,
     drop: wgpu::RenderPipeline,
@@ -261,6 +352,7 @@ pub struct Renderer {
     debug_overlay: DebugOverlay,
     hud_overlay: HudOverlay,
     camera: Uniform,
+    shadow_pose: Uniform,
     preview: CharacterPreview,
     character_layout: wgpu::BindGroupLayout,
     transform_layout: wgpu::BindGroupLayout,
@@ -276,6 +368,7 @@ pub struct Renderer {
     drop_mesh: Option<MeshBuffers>,
     weapon_drop_mesh: Option<MeshBuffers>,
     drawable: bool,
+    started: Instant,
 }
 
 impl Renderer {
@@ -336,6 +429,7 @@ impl Renderer {
                 concat!(
                     include_str!("frame.wgsl"),
                     include_str!("world.wgsl"),
+                    include_str!("shadow.wgsl"),
                     include_str!("character.wgsl"),
                     include_str!("weapon.wgsl"),
                     include_str!("effects.wgsl")
@@ -369,6 +463,12 @@ impl Renderer {
             &character_layout,
             size_of::<JointTransforms>(),
         );
+        let shadow_pose = Uniform::new(
+            &device,
+            "Shadow character joints",
+            &character_layout,
+            size_of::<JointTransforms>(),
+        );
         let preview = CharacterPreview {
             camera: Uniform::new(
                 &device,
@@ -389,6 +489,13 @@ impl Renderer {
             bind_group_layouts: &[&bind_layout],
             push_constant_ranges: &[],
         });
+        let shadow_layout = create_shadow_layout(&device);
+        let world_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("World pipeline layout"),
+                bind_group_layouts: &[&bind_layout, &shadow_layout],
+                push_constant_ranges: &[],
+            });
         let (menu_texture_layout, menu_background_texture) =
             load_menu_background(&device, &queue, config.format.is_srgb())?;
         let menu_background_layout =
@@ -397,6 +504,12 @@ impl Renderer {
                 bind_group_layouts: &[&bind_layout, &menu_texture_layout],
                 push_constant_ranges: &[],
             });
+        let (cloud_noise_layout, cloud_noise) = load_cloud_noise(&device, &queue)?;
+        let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Sky pipeline layout"),
+            bind_group_layouts: &[&bind_layout, &cloud_noise_layout],
+            push_constant_ranges: &[],
+        });
         let character_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Character pipeline layout"),
@@ -411,7 +524,7 @@ impl Renderer {
             });
         let remote_item_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Remote item pipeline layout"),
-            bind_group_layouts: &[&bind_layout, &transform_layout],
+            bind_group_layouts: &[&bind_layout, &shadow_layout, &transform_layout],
             push_constant_ranges: &[],
         });
         let remote_weapon_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -467,6 +580,69 @@ impl Renderer {
                 cache: None,
             })
         };
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Sun shadow map"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("shadow_vs"),
+                compilation_options: Default::default(),
+                buffers: &[BLOCK_LAYOUT],
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SHADOW_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let character_shadow_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Player shadow map"),
+                layout: Some(&character_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("character_shadow_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: size_of::<CharacterVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &character::ATTRIBUTES,
+                    }],
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: SHADOW_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
         let menu_background = make_pipeline(
             "Menu background",
             &menu_background_layout,
@@ -475,17 +651,40 @@ impl Renderer {
             &[],
             Some(false),
         );
-        let sky = make_pipeline(
-            "Sky",
-            &pipeline_layout,
-            "fullscreen_vs",
-            "sky_fs",
-            &[],
-            Some(false),
-        );
+        let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Sky"),
+            layout: Some(&sky_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("sky_vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("sky_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
         let world = make_pipeline(
             "Voxels",
-            &pipeline_layout,
+            &world_pipeline_layout,
             "world_vs",
             "world_fs",
             &[BLOCK_LAYOUT],
@@ -493,7 +692,7 @@ impl Renderer {
         );
         let drop = make_pipeline(
             "Dropped item",
-            &pipeline_layout,
+            &world_pipeline_layout,
             "world_vs",
             "held_fs",
             &[BLOCK_LAYOUT],
@@ -501,7 +700,7 @@ impl Renderer {
         );
         let held = make_pipeline(
             "Held block",
-            &pipeline_layout,
+            &world_pipeline_layout,
             "held_vs",
             "held_fs",
             &[BLOCK_LAYOUT],
@@ -645,6 +844,8 @@ impl Renderer {
             (!mesh.indices.is_empty()).then(|| MeshBuffers::voxels(&device, "Voxel mesh", mesh));
         let drop_mesh = None;
         let weapon_drop_mesh = None;
+        let (shadow_map, player_shadow_map, shadow_binding) =
+            create_shadow_target(&device, &shadow_layout, 1);
         if let Some(error) = device.pop_error_scope().await {
             bail!("graphics pipeline validation failed: {error}");
         }
@@ -657,8 +858,17 @@ impl Renderer {
             adapter_info: info,
             config,
             depth,
+            shadow_layout,
+            shadow_pipeline,
+            character_shadow_pipeline,
+            shadow_map,
+            player_shadow_map,
+            shadow_binding,
+            shadow_size: 1,
+            shadow_valid: false,
             menu_background,
             menu_background_texture,
+            cloud_noise,
             sky,
             world,
             drop,
@@ -676,6 +886,7 @@ impl Renderer {
             debug_overlay,
             hud_overlay,
             camera,
+            shadow_pose,
             preview,
             character_layout,
             transform_layout,
@@ -691,6 +902,7 @@ impl Renderer {
             drop_mesh,
             weapon_drop_mesh,
             drawable: size.width != 0 && size.height != 0,
+            started: Instant::now(),
         })
     }
 
@@ -782,7 +994,8 @@ impl Renderer {
                 && let Some(mesh) = &self.held_meshes[mesh_index]
             {
                 pass.set_pipeline(&self.remote_item_pipeline);
-                pass.set_bind_group(1, &self.remote_item_poses[index].binding, &[]);
+                pass.set_bind_group(1, &self.shadow_binding, &[]);
+                pass.set_bind_group(2, &self.remote_item_poses[index].binding, &[]);
                 mesh.draw(pass, 0);
             }
         }
@@ -835,6 +1048,52 @@ impl Renderer {
     pub fn update_world(&mut self, mesh: &Mesh) {
         self.mesh = (!mesh.indices.is_empty())
             .then(|| MeshBuffers::voxels(&self.device, "Voxel mesh", mesh));
+        self.shadow_valid = false;
+    }
+
+    fn render_shadow_map(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Sun shadow map"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_map,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.shadow_pipeline);
+        pass.set_bind_group(0, &self.camera.binding, &[]);
+        if let Some(mesh) = &self.mesh {
+            mesh.draw(&mut pass, 0);
+        }
+    }
+
+    fn render_player_shadow_map(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Player shadow map"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.player_shadow_map,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.character_shadow_pipeline);
+        pass.set_bind_group(0, &self.camera.binding, &[]);
+        pass.set_bind_group(1, &self.shadow_pose.binding, &[]);
+        self.character.mesh.draw(&mut pass, 0);
+        for (pose, &mesh_index) in self.remote_poses.iter().zip(&self.remote_draw) {
+            pass.set_bind_group(1, &pose.binding, &[]);
+            self.remote_meshes[mesh_index].1.draw(&mut pass, 0);
+        }
     }
 
     pub fn update_drops(&mut self, mesh: &Mesh) {
@@ -904,11 +1163,18 @@ impl Renderer {
         let player = frame.player;
         let in_game = frame.hud.screen.in_game();
         let view = surface_frame.texture.create_view(&Default::default());
-        self.camera
-            .write(&self.queue, &ViewUniform::new(&frame, &self.config));
+        let cloud_time = self.started.elapsed().as_secs_f32() % 3600.0;
+        self.camera.write(
+            &self.queue,
+            &ViewUniform::new(&frame, &self.config, cloud_time),
+        );
         self.character.pose.write(
             &self.queue,
             &player.joints.map(|joint| joint.to_cols_array_2d()),
+        );
+        self.shadow_pose.write(
+            &self.queue,
+            &player.shadow_joints.map(|joint| joint.to_cols_array_2d()),
         );
         self.prepare_remotes(frame.remotes);
         let mut encoder = self
@@ -916,6 +1182,29 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Scene encoder"),
             });
+        // The sun and the voxel world are static, so the world shadow map is only rendered
+        // after world edits or a shadow quality change. Players are animated, so a light
+        // player-only map is redrawn each frame when their shadows are enabled.
+        let shadow_quality = frame.settings.shadow_quality();
+        if shadow_quality > 0 {
+            let resolution = shadow_resolution(shadow_quality);
+            if self.shadow_size != resolution {
+                let (view, players, binding) =
+                    create_shadow_target(&self.device, &self.shadow_layout, resolution);
+                self.shadow_map = view;
+                self.player_shadow_map = players;
+                self.shadow_binding = binding;
+                self.shadow_size = resolution;
+                self.shadow_valid = false;
+            }
+            if !self.shadow_valid {
+                self.render_shadow_map(&mut encoder);
+                self.shadow_valid = true;
+            }
+            if in_game && frame.settings.player_shadows {
+                self.render_player_shadow_map(&mut encoder);
+            }
+        }
         {
             let mut pass = render_pass(
                 &mut encoder,
@@ -930,15 +1219,16 @@ impl Renderer {
                 pass.set_bind_group(1, &self.menu_background_texture, &[]);
                 pass.draw(0..3, 0..1);
             } else {
-                pass.set_pipeline(&self.sky);
-                pass.draw(0..3, 0..1);
-
+                // Opaque geometry goes first so the full-screen volumetric sky only shades
+                // pixels that are actually visible around it (depth-tested at the far plane).
                 if let Some(mesh) = &self.mesh {
                     pass.set_pipeline(&self.world);
+                    pass.set_bind_group(1, &self.shadow_binding, &[]);
                     mesh.draw(&mut pass, 0);
                 }
                 if let Some(mesh) = &self.drop_mesh {
                     pass.set_pipeline(&self.drop);
+                    pass.set_bind_group(1, &self.shadow_binding, &[]);
                     mesh.draw(&mut pass, 0);
                 }
                 if let Some(mesh) = &self.weapon_drop_mesh {
@@ -953,6 +1243,11 @@ impl Renderer {
                     self.character.draw(&mut pass, &self.character.pose, false);
                     self.draw_weapon(&mut pass, player);
                     self.draw_held(&mut pass, player.held_item);
+                }
+                pass.set_pipeline(&self.sky);
+                pass.set_bind_group(1, &self.cloud_noise, &[]);
+                pass.draw(0..3, 0..1);
+                if in_game && !player.first_person {
                     self.draw_effects(&mut pass);
                     if frame.reticle {
                         self.draw_reticle(&mut pass);
@@ -1096,6 +1391,7 @@ impl Renderer {
             && let Some(mesh) = &self.held_meshes[index]
         {
             pass.set_pipeline(&self.held);
+            pass.set_bind_group(1, &self.shadow_binding, &[]);
             mesh.draw(pass, 0);
         }
     }
@@ -1199,6 +1495,138 @@ fn render_pass<'a>(
     })
 }
 
+const CLOUD_NOISE_SIZE: u32 = 512;
+const CLOUD_NOISE_CELLS: u32 = 32;
+
+fn periodic_value_noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+    let xi = x.floor() as i32;
+    let yi = y.floor() as i32;
+    let fx = x - xi as f32;
+    let fy = y - yi as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let hash = |x: i32, y: i32| {
+        let x = x.rem_euclid(period) as u32;
+        let y = y.rem_euclid(period) as u32;
+        let mut h = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x85eb_ca6b) ^ seed;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb_352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846c_a68b);
+        h ^= h >> 16;
+        (h & 0xffff) as f32 / 65535.0
+    };
+    let a = hash(xi, yi);
+    let b = hash(xi + 1, yi);
+    let c = hash(xi, yi + 1);
+    let d = hash(xi + 1, yi + 1);
+    let top = a + (b - a) * ux;
+    let bottom = c + (d - c) * ux;
+    top + (bottom - top) * uy
+}
+
+fn cloud_noise_pixels() -> Vec<u8> {
+    // RGBA channels hold independent periodic value noise at increasing frequencies, so a
+    // single texture fetch gives a whole fbm octave set instead of dozens of hash evaluations.
+    const FREQUENCIES: [u32; 4] = [1, 2, 4, 4];
+    const SEEDS: [u32; 4] = [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344];
+    let size = CLOUD_NOISE_SIZE as usize;
+    let cells = CLOUD_NOISE_CELLS as f32;
+    let mut pixels = vec![0; size * size * 4];
+    for py in 0..size {
+        for px in 0..size {
+            let base_x = (px as f32 + 0.5) * cells / size as f32;
+            let base_y = (py as f32 + 0.5) * cells / size as f32;
+            let texel = (py * size + px) * 4;
+            for channel in 0..4 {
+                let frequency = FREQUENCIES[channel];
+                let period = (CLOUD_NOISE_CELLS * frequency) as i32;
+                let value = periodic_value_noise(
+                    base_x * frequency as f32,
+                    base_y * frequency as f32,
+                    period,
+                    SEEDS[channel],
+                );
+                pixels[texel + channel] = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    pixels
+}
+
+fn load_cloud_noise(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<(wgpu::BindGroupLayout, wgpu::BindGroup)> {
+    let pixels = cloud_noise_pixels();
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("Cloud noise texture"),
+            size: wgpu::Extent3d {
+                width: CLOUD_NOISE_SIZE,
+                height: CLOUD_NOISE_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &pixels,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Cloud noise sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Cloud noise layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Cloud noise binding"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(
+                    &texture.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+    Ok((layout, binding))
+}
+
 fn load_menu_background(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1286,6 +1714,97 @@ fn load_menu_background(
         ],
     });
     Ok((layout, binding))
+}
+
+fn create_shadow_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Shadow map layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+fn create_shadow_texture(device: &wgpu::Device, label: &str, size: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+fn create_shadow_target(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    size: u32,
+) -> (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup) {
+    let world = create_shadow_texture(device, "Sun shadow map", size);
+    let players = create_shadow_texture(device, "Player shadow map", size);
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Shadow comparison sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+    let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Shadow map binding"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&world),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&players),
+            },
+        ],
+    });
+    (world, players, binding)
 }
 
 fn depth_view(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::TextureView {

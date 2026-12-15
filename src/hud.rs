@@ -173,7 +173,13 @@ impl SettingsPage {
             Self::Sound => &Slider::SOUND,
             Self::Mouse => &[Slider::Sensitivity],
             Self::Keys => &[],
-            Self::Graphics => &[Slider::FpsLimit],
+            Self::Graphics => &[
+                Slider::FpsLimit,
+                Slider::CloudDistance,
+                Slider::CloudQuality,
+                Slider::CloudAmount,
+                Slider::ShadowQuality,
+            ],
         }
     }
 }
@@ -691,32 +697,44 @@ impl HudLayout {
     }
 
     pub fn settings_window_mode(&self, mode: WindowMode) -> Rect {
-        self.settings_rect(28.0 + mode as usize as f32 * 204.0, 134.0, 196.0, 36.0)
+        self.settings_rect(28.0 + mode as usize as f32 * 204.0, 130.0, 196.0, 34.0)
     }
 
     pub fn settings_vsync(&self) -> Rect {
-        self.settings_rect(28.0, 184.0, 610.0, 40.0)
+        self.settings_rect(28.0, 172.0, 196.0, 34.0)
+    }
+
+    pub fn settings_clouds(&self) -> Rect {
+        self.settings_rect(232.0, 172.0, 196.0, 34.0)
+    }
+
+    pub fn settings_player_shadows(&self) -> Rect {
+        self.settings_rect(436.0, 172.0, 196.0, 34.0)
     }
 
     pub fn slider_row(&self, slider: Slider) -> Rect {
+        if slider.compact() {
+            let index = SettingsPage::Graphics
+                .sliders()
+                .iter()
+                .position(|&entry| entry == slider)
+                .unwrap_or(0) as f32;
+            return self.settings_rect(28.0, 212.0 + 44.0 * index, 610.0, 44.0);
+        }
         let index = match slider {
             Slider::Master | Slider::Sensitivity => 0.0,
             Slider::Effects => 1.0,
             Slider::Ambience => 2.0,
-            Slider::FpsLimit => 0.0,
+            _ => 0.0,
         };
-        let top = if slider == Slider::FpsLimit {
-            236.0
-        } else {
-            129.0 + 78.0 * index
-        };
-        self.settings_rect(28.0, top, 610.0, 64.0)
+        self.settings_rect(28.0, 129.0 + 78.0 * index, 610.0, 64.0)
     }
 
     pub fn slider_track(&self, slider: Slider) -> Rect {
         let row = self.slider_row(slider);
+        let top = if slider.compact() { 30.0 } else { 44.0 };
         Rect {
-            origin: row.origin + vec2(18.0, 44.0) * self.settings_scale,
+            origin: row.origin + vec2(18.0, top) * self.settings_scale,
             size: vec2(574.0, 6.0) * self.settings_scale,
         }
     }
@@ -747,6 +765,8 @@ impl HudLayout {
                     .any(|action| self.key_row(action).contains(point))
             || page == SettingsPage::Graphics
                 && (self.settings_vsync().contains(point)
+                    || self.settings_clouds().contains(point)
+                    || self.settings_player_shadows().contains(point)
                     || WindowMode::ALL
                         .into_iter()
                         .any(|mode| self.settings_window_mode(mode).contains(point)))
@@ -828,8 +848,25 @@ mod tests {
             assert!(inside(layout.settings_window_mode(mode)));
         }
         assert!(inside(layout.settings_vsync()));
-        let fps = layout.slider_row(Slider::FpsLimit);
-        assert!(inside(fps));
-        assert!(fps.origin.y + fps.size.y < layout.settings_back().origin.y);
+        assert!(inside(layout.settings_clouds()));
+        assert!(inside(layout.settings_player_shadows()));
+        assert!(
+            layout.settings_vsync().origin.x + layout.settings_vsync().size.x
+                < layout.settings_clouds().origin.x
+        );
+        assert!(
+            layout.settings_clouds().origin.x + layout.settings_clouds().size.x
+                < layout.settings_player_shadows().origin.x
+        );
+        let footer = layout.settings.origin.y + 433.0 * layout.settings_scale;
+        let mut previous_bottom = 0.0;
+        for &slider in SettingsPage::Graphics.sliders() {
+            let row = layout.slider_row(slider);
+            assert!(inside(row));
+            assert!(row.origin.y >= previous_bottom - 0.001);
+            assert!(row.origin.y + row.size.y <= footer);
+            previous_bottom = row.origin.y + row.size.y;
+        }
+        assert!(inside(layout.slider_track(Slider::ShadowQuality)));
     }
 }

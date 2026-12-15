@@ -38,7 +38,10 @@ struct RemoteTransform {
     transform: mat4x4<f32>,
 }
 
-@group(1) @binding(0) var<uniform> remote_transform: RemoteTransform;
+@group(2) @binding(0) var<uniform> remote_transform: RemoteTransform;
+@group(1) @binding(5) var shadow_map: texture_depth_2d;
+@group(1) @binding(6) var shadow_sampler: sampler_comparison;
+@group(1) @binding(7) var player_shadow_map: texture_depth_2d;
 
 @vertex
 fn held_remote_vs(input: WorldVertex) -> WorldFragment {
@@ -93,12 +96,79 @@ fn block_color(material: u32, pixel: vec2<i32>, cell: vec3<i32>) -> vec3<f32> {
     }
 }
 
+// view.shadow = (quality 0..3 where 0 disables shadows, shadow map resolution, depth range,
+// player shadow flag). The hardware comparison sampler performs a 2x2 percentage-closer
+// filter in a single fetch; player shadows are cached in a second map redrawn per frame.
+fn shadow_visibility(position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if view.shadow.x < 0.5 {
+        return 1.0;
+    }
+    // Bias the lookup slightly off the surface so lit faces do not shadow themselves.
+    let world = position + normal * 0.055;
+    let clip = view.sun_view_projection * vec4<f32>(world, 1.0);
+    let ndc = clip.xy / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if any(uv < vec2<f32>(0.0))
+        || any(uv >= vec2<f32>(1.0))
+        || clip.z <= 0.0
+        || clip.z >= 1.0
+    {
+        return 1.0;
+    }
+    let depth = clip.z - 0.055 / max(view.shadow.z, 0.001);
+    let texel = 1.0 / max(view.shadow.y, 1.0);
+    let players = view.shadow.w > 0.5;
+    if view.shadow.x < 1.5 {
+        let visibility = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
+        if players {
+            return visibility * textureSampleCompareLevel(player_shadow_map, shadow_sampler, uv, depth);
+        }
+        return visibility;
+    }
+    var visibility = 0.0;
+    var player_visibility = 0.0;
+    if view.shadow.x < 2.5 {
+        for (var y = 0; y < 2; y += 1) {
+            for (var x = 0; x < 2; x += 1) {
+                let offset = (vec2<f32>(f32(x), f32(y)) - vec2<f32>(0.5)) * texel * 0.75;
+                visibility += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, depth);
+                if players {
+                    player_visibility += textureSampleCompareLevel(player_shadow_map, shadow_sampler, uv + offset, depth);
+                }
+            }
+        }
+        let result = visibility * 0.25;
+        if players {
+            return result * player_visibility * 0.25;
+        }
+        return result;
+    }
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel;
+            visibility += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, depth);
+            if players {
+                player_visibility += textureSampleCompareLevel(player_shadow_map, shadow_sampler, uv + offset, depth);
+            }
+        }
+    }
+    let result = visibility * (1.0 / 9.0);
+    if players {
+        return result * player_visibility * (1.0 / 9.0);
+    }
+    return result;
+}
+
 fn shade_block(input: WorldFragment, cell: vec3<i32>) -> vec3<f32> {
     let pixel = vec2<i32>(clamp(floor(input.uv * 16.0), vec2(0.0), vec2(15.0)));
     let albedo = linear_rgb(block_color(input.material, pixel, cell));
     let direct = max(dot(input.normal, SUN), 0.0);
-    let hemispheric = mix(vec3(0.46, 0.52, 0.60), vec3(0.91, 0.97, 1.02), input.normal.y * 0.5 + 0.5);
-    let lit = albedo * (hemispheric + vec3(0.68, 0.60, 0.40) * direct) * input.light;
+    var direct_light = 0.0;
+    if direct > 0.0 {
+        direct_light = direct * shadow_visibility(input.position, input.normal);
+    }
+    let hemispheric = mix(vec3(0.42, 0.48, 0.56), vec3(0.84, 0.90, 0.95), input.normal.y * 0.5 + 0.5);
+    let lit = albedo * (hemispheric + vec3(0.92, 0.80, 0.52) * direct_light) * input.light;
     let range = distance(input.position, view.eye.xyz);
     let fog = 1.0 - exp(-range * range * 0.00027);
     return mix(lit, linear_rgb(HORIZON), fog);

@@ -281,15 +281,23 @@ pub enum Slider {
     Ambience,
     Sensitivity,
     FpsLimit,
+    CloudDistance,
+    CloudQuality,
+    CloudAmount,
+    ShadowQuality,
 }
 
 impl Slider {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 9] = [
         Self::Master,
         Self::Effects,
         Self::Ambience,
         Self::Sensitivity,
         Self::FpsLimit,
+        Self::CloudDistance,
+        Self::CloudQuality,
+        Self::CloudAmount,
+        Self::ShadowQuality,
     ];
 
     pub const SOUND: [Self; 3] = [Self::Master, Self::Effects, Self::Ambience];
@@ -301,6 +309,10 @@ impl Slider {
             Self::Ambience => "Звуки окружения",
             Self::Sensitivity => "Чувствительность мыши",
             Self::FpsLimit => "Лимит FPS",
+            Self::CloudDistance => "Дальность облаков",
+            Self::CloudQuality => "Качество облаков",
+            Self::CloudAmount => "Количество облаков",
+            Self::ShadowQuality => "Качество теней",
         }
     }
 
@@ -308,6 +320,19 @@ impl Slider {
         match self {
             Self::FpsLimit if value == 0 => "Без ограничения".into(),
             Self::FpsLimit => format!("{value} FPS"),
+            Self::CloudDistance => format!("{value} м"),
+            Self::CloudQuality => match value {
+                0 => "Низкое".into(),
+                1 => "Среднее".into(),
+                _ => "Высокое".into(),
+            },
+            Self::CloudAmount => format!("{value}%"),
+            Self::ShadowQuality => match value {
+                0 => "Выключены".into(),
+                1 => "Низкое".into(),
+                2 => "Среднее".into(),
+                _ => "Высокое".into(),
+            },
             _ => format!("{value}%"),
         }
     }
@@ -316,8 +341,33 @@ impl Slider {
         match self {
             Self::Sensitivity => (20, 250),
             Self::FpsLimit => (0, 300),
+            Self::CloudDistance => (60, 320),
+            Self::CloudQuality => (0, 2),
+            Self::ShadowQuality => (0, 3),
             _ => (0, 100),
         }
+    }
+
+    fn default_value(self) -> u16 {
+        match self {
+            Self::Master | Self::Effects | Self::Ambience | Self::Sensitivity => 100,
+            Self::FpsLimit => 0,
+            Self::CloudDistance => 220,
+            Self::CloudQuality => 2,
+            Self::CloudAmount => 50,
+            Self::ShadowQuality => 2,
+        }
+    }
+
+    pub fn compact(self) -> bool {
+        matches!(
+            self,
+            Self::FpsLimit
+                | Self::CloudDistance
+                | Self::CloudQuality
+                | Self::CloudAmount
+                | Self::ShadowQuality
+        )
     }
 }
 
@@ -363,18 +413,19 @@ pub struct Settings {
     values: [u16; Slider::ALL.len()],
     pub window_mode: WindowMode,
     pub vsync: bool,
+    pub clouds: bool,
+    pub player_shadows: bool,
     pub bindings: Bindings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            values: Slider::ALL.map(|slider| match slider {
-                Slider::FpsLimit => 0,
-                _ => 100,
-            }),
+            values: Slider::ALL.map(Slider::default_value),
             window_mode: WindowMode::default(),
             vsync: true,
+            clouds: true,
+            player_shadows: true,
             bindings: Bindings::default(),
         }
     }
@@ -412,6 +463,8 @@ impl Settings {
         }
         contents.push_str(&format!("WindowMode={}\n", self.window_mode.id()));
         contents.push_str(&format!("VSync={}\n", self.vsync));
+        contents.push_str(&format!("Clouds={}\n", self.clouds));
+        contents.push_str(&format!("PlayerShadows={}\n", self.player_shadows));
         for action in Action::ALL {
             let button = self.bindings.button(action);
             contents.push_str(&format!("{}={}\n", action.id(), button.code()));
@@ -436,6 +489,10 @@ impl Settings {
                 }
             } else if id == "VSync" {
                 settings.vsync = value != "false";
+            } else if id == "Clouds" {
+                settings.clouds = value != "false";
+            } else if id == "PlayerShadows" {
+                settings.player_shadows = value != "false";
             } else if let Some(action) = Action::ALL.into_iter().find(|&action| action.id() == id)
                 && let Some(button) = Button::parse(value)
             {
@@ -475,6 +532,22 @@ impl Settings {
     pub fn fps_limit(&self) -> u16 {
         self.value(Slider::FpsLimit)
     }
+
+    pub fn cloud_distance(&self) -> f32 {
+        f32::from(self.value(Slider::CloudDistance))
+    }
+
+    pub fn cloud_amount(&self) -> f32 {
+        self.fraction(Slider::CloudAmount)
+    }
+
+    pub fn cloud_quality(&self) -> f32 {
+        f32::from(self.value(Slider::CloudQuality))
+    }
+
+    pub fn shadow_quality(&self) -> u16 {
+        self.value(Slider::ShadowQuality)
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -508,8 +581,14 @@ mod tests {
         settings.set_fraction(Slider::Master, 0.60);
         settings.set_fraction(Slider::Sensitivity, 0.65);
         settings.set_fraction(Slider::FpsLimit, 0.48);
+        settings.set_fraction(Slider::CloudDistance, 0.5);
+        settings.set_fraction(Slider::CloudQuality, 0.5);
+        settings.set_fraction(Slider::CloudAmount, 0.75);
+        settings.set_fraction(Slider::ShadowQuality, 2.0 / 3.0);
         settings.window_mode = WindowMode::Borderless;
         settings.vsync = false;
+        settings.clouds = false;
+        settings.player_shadows = false;
 
         let restored = Settings::decode(&settings.encode());
         assert_eq!(restored.bindings.button(Action::Zoom), Key(KeyC));
@@ -535,9 +614,27 @@ mod tests {
         );
         assert_eq!(restored.window_mode, WindowMode::Borderless);
         assert!(!restored.vsync);
+        assert!(!restored.clouds);
+        assert!(!restored.player_shadows);
         assert_eq!(restored.fps_limit(), 144);
+        assert_eq!(
+            restored.value(Slider::CloudDistance),
+            settings.value(Slider::CloudDistance)
+        );
+        assert_eq!(restored.value(Slider::CloudQuality), 1);
+        assert_eq!(restored.value(Slider::CloudAmount), 75);
+        assert_eq!(restored.shadow_quality(), 2);
         assert_eq!(Slider::FpsLimit.format_value(0), "Без ограничения");
         assert_eq!(Slider::FpsLimit.format_value(144), "144 FPS");
+        assert_eq!(Slider::CloudDistance.format_value(220), "220 м");
+        assert_eq!(Slider::CloudQuality.format_value(0), "Низкое");
+        assert_eq!(Slider::CloudQuality.format_value(1), "Среднее");
+        assert_eq!(Slider::CloudQuality.format_value(2), "Высокое");
+        assert_eq!(Slider::CloudAmount.format_value(50), "50%");
+        assert_eq!(Slider::ShadowQuality.format_value(0), "Выключены");
+        assert_eq!(Slider::ShadowQuality.format_value(1), "Низкое");
+        assert_eq!(Slider::ShadowQuality.format_value(2), "Среднее");
+        assert_eq!(Slider::ShadowQuality.format_value(3), "Высокое");
     }
 
     #[test]
@@ -545,7 +642,28 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.window_mode, WindowMode::Windowed);
         assert!(settings.vsync);
+        assert!(settings.clouds);
+        assert!(settings.player_shadows);
         assert_eq!(settings.fps_limit(), 0);
         assert_eq!(Slider::FpsLimit.range(), (0, 300));
+        assert_eq!(Slider::CloudDistance.range(), (60, 320));
+        assert_eq!(Slider::CloudQuality.range(), (0, 2));
+        assert_eq!(Slider::CloudAmount.range(), (0, 100));
+        assert_eq!(Slider::ShadowQuality.range(), (0, 3));
+        let restored = Settings::decode("FpsLimit=144\n");
+        assert!(restored.clouds);
+        assert!(restored.player_shadows);
+        assert_eq!(restored.value(Slider::CloudDistance), 220);
+        assert_eq!(restored.value(Slider::CloudQuality), 2);
+        assert_eq!(restored.value(Slider::CloudAmount), 50);
+        assert_eq!(restored.shadow_quality(), 2);
+        let clamped = Settings::decode(
+            "CloudDistance=9999\nCloudQuality=999\nCloudAmount=9999\nShadowQuality=9999\n",
+        );
+        assert_eq!(clamped.value(Slider::CloudDistance), 320);
+        assert_eq!(clamped.value(Slider::CloudQuality), 2);
+        assert_eq!(clamped.value(Slider::CloudAmount), 100);
+        assert_eq!(clamped.shadow_quality(), 3);
+        assert!(!Settings::decode("PlayerShadows=false\n").player_shadows);
     }
 }
