@@ -20,6 +20,7 @@ use crate::{
 use super::{
     Frame,
     hud_atlas::{ATLAS_SIZE, HudArt, Mask},
+    ui_anim::{self, UiAnimation},
 };
 
 const INK: u32 = 0xf2e5cf;
@@ -44,6 +45,10 @@ pub(super) struct HudOverlay {
     quads: Vec<Quad>,
     main_quad_count: u32,
     art: HudArt,
+    anim: UiAnimation,
+    /// Entrance transform of the panel drawn this frame, reused by the 3D preview.
+    preview_alpha: f32,
+    preview_offset: Vec2,
     srgb: bool,
 }
 
@@ -144,6 +149,9 @@ impl HudOverlay {
             quads: Vec::with_capacity(128),
             main_quad_count: 0,
             art,
+            anim: UiAnimation::new(),
+            preview_alpha: 1.0,
+            preview_offset: Vec2::ZERO,
             srgb: format.is_srgb(),
         })
     }
@@ -156,13 +164,18 @@ impl HudOverlay {
         frame: &Frame<'_>,
     ) -> bool {
         self.quads.clear();
+        let hud = frame.hud;
+        self.anim.begin(ui_anim::screen_key(&hud.screen), frame.now);
         let mut canvas = Canvas {
             quads: &mut self.quads,
             art: &self.art,
+            anim: &mut self.anim,
             screen: layout.screen,
+            now: frame.now,
             srgb: self.srgb,
+            alpha: 1.0,
+            offset: Vec2::ZERO,
         };
-        let hud = frame.hud;
         let admin = frame.items.is_admin();
         let vitals = frame.player.vitals;
         let mut dragged = None;
@@ -205,6 +218,10 @@ impl HudOverlay {
                 }
             }
         }
+        self.preview_alpha = canvas.alpha;
+        self.preview_offset = canvas.offset;
+        canvas.alpha = 1.0;
+        canvas.offset = Vec2::ZERO;
         if hud.save_failed {
             canvas.save_error(layout.hotbar_scale);
         }
@@ -215,6 +232,7 @@ impl HudOverlay {
         {
             canvas.dragged_stack(stack, cursor, layout, admin);
         }
+        self.anim.finish();
         let data: &[u8] = bytemuck::cast_slice(&self.quads);
         if data.len() as u64 > self.instances.size() {
             self.instances = instance_buffer(device, data.len().next_power_of_two());
@@ -229,6 +247,17 @@ impl HudOverlay {
 
     pub fn draw_dragged_stack(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_quads(pass, self.main_quad_count..self.quads.len() as u32);
+    }
+
+    /// Whether menu easing still needs another frame.
+    pub fn ui_animating(&self) -> bool {
+        self.anim.animating()
+    }
+
+    /// Opacity and slide of the current panel, so the 3D character preview fades
+    /// and moves together with its stage.
+    pub fn preview_entrance(&self) -> (f32, Vec2) {
+        (self.preview_alpha, self.preview_offset)
     }
 
     fn draw_quads(&self, pass: &mut wgpu::RenderPass<'_>, quads: Range<u32>) {
@@ -251,12 +280,24 @@ fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
 struct Canvas<'a> {
     quads: &'a mut Vec<Quad>,
     art: &'a HudArt,
+    anim: &'a mut UiAnimation,
     screen: Vec2,
+    now: Instant,
     srgb: bool,
+    /// Opacity and vertical slide shared by every quad of an opening panel.
+    alpha: f32,
+    offset: Vec2,
 }
 
 impl Canvas<'_> {
+    fn enter(&mut self, scale: f32) {
+        let enter = self.anim.enter(scale, self.now);
+        self.alpha = enter.alpha;
+        self.offset = enter.offset;
+    }
+
     fn dim(&mut self) {
+        let offset = std::mem::take(&mut self.offset);
         self.gradient(
             Rect {
                 origin: Vec2::ZERO,
@@ -267,6 +308,7 @@ impl Canvas<'_> {
             0.76,
             0.0,
         );
+        self.offset = offset;
     }
 
     fn panel(&mut self, panel: Rect, s: f32) {
@@ -281,6 +323,7 @@ impl Canvas<'_> {
 
     fn inventory(&mut self, hud: &Hud, layout: &HudLayout, items: &Items, dragged: Option<Slot>) {
         let s = layout.menu_scale;
+        self.enter(s);
         let rect = |x, y, w, h| layout.menu_rect(x, y, w, h);
         let point = |x, y| layout.menu_point(x, y);
         let hovered = |rect: Rect| hud.cursor.is_some_and(|cursor| rect.contains(cursor));
@@ -503,6 +546,7 @@ impl Canvas<'_> {
 
     fn main_menu(&mut self, hud: &Hud, layout: &HudLayout, menu: MainMenu) {
         let (panel, s) = layout.main_menu_panel(menu.in_game);
+        self.enter(s);
         if menu.in_game {
             self.dim();
         }
@@ -541,6 +585,7 @@ impl Canvas<'_> {
     fn credits(&mut self, hud: &Hud, layout: &HudLayout, credits: Credits, now: Instant) {
         let panel = layout.credits;
         let s = layout.credits_scale;
+        self.enter(s);
         self.dim();
         self.panel(panel, s);
         self.centered_text(
@@ -578,6 +623,7 @@ impl Canvas<'_> {
     fn creator(&mut self, hud: &Hud, layout: &HudLayout, creator: &CharacterCreator) {
         let panel = layout.creator;
         let s = layout.creator_scale;
+        self.enter(s);
         let hovered = |rect: Rect| hud.cursor.is_some_and(|point| rect.contains(point));
         self.panel(panel, s);
         self.text(
@@ -656,6 +702,7 @@ impl Canvas<'_> {
     fn worlds(&mut self, hud: &Hud, layout: &HudLayout, menu: &WorldMenu) {
         let panel = layout.worlds;
         let s = layout.worlds_scale;
+        self.enter(s);
         let hovered = |rect: Rect| hud.cursor.is_some_and(|point| rect.contains(point));
         self.panel(panel, s);
         self.text("Миры", panel.origin + vec2(24.0, 46.0) * s, 1.95 * s, INK);
@@ -748,6 +795,7 @@ impl Canvas<'_> {
     fn network(&mut self, hud: &Hud, layout: &HudLayout, menu: &NetworkMenu) {
         let panel = layout.network;
         let s = layout.network_scale;
+        self.enter(s);
         let hovered = |rect: Rect| hud.cursor.is_some_and(|point| rect.contains(point));
         self.panel(panel, s);
         self.text(
@@ -862,6 +910,7 @@ impl Canvas<'_> {
     fn world_creator(&mut self, hud: &Hud, layout: &HudLayout, creator: &WorldCreator) {
         let panel = layout.world_creator;
         let s = layout.world_creator_scale;
+        self.enter(s);
         let point = |x, y| panel.origin + vec2(x, y) * s;
         let hovered = |rect: Rect| hud.cursor.is_some_and(|point| rect.contains(point));
         self.dim();
@@ -973,6 +1022,7 @@ impl Canvas<'_> {
         settings: &Settings,
     ) {
         let s = layout.settings_scale;
+        self.enter(s);
         let hovered = |rect: Rect| hud.cursor.is_some_and(|point| rect.contains(point));
         self.dim();
         self.panel(layout.settings, s);
@@ -1162,6 +1212,8 @@ impl Canvas<'_> {
             }
         }
         if open {
+            let (alpha, offset) = (self.alpha, self.offset);
+            self.enter(s);
             self.slot(input, s, true, false);
             let start = input.origin + vec2(10.0, 19.0) * s;
             self.text(">", start, s, BRASS);
@@ -1181,6 +1233,8 @@ impl Canvas<'_> {
                 },
                 s,
             );
+            self.alpha = alpha;
+            self.offset = offset;
         }
     }
 
@@ -1325,12 +1379,17 @@ impl Canvas<'_> {
     }
 
     fn slot(&mut self, rect: Rect, scale: f32, active: bool, hovered: bool) {
-        let (rim, well) = match (active, hovered) {
-            (true, true) => ([0xf0c890, 0xae8758], [0x665139, 0x483624]),
-            (true, _) => ([0xd6b179, 0x93714a], [0x51402d, 0x342a20]),
-            (_, true) => ([0x9d8059, 0x6a5441], [0x28211b, 0x342920]),
-            _ => ([0x6c5947, 0x4b4035], [0x1b1816, 0x2b241e]),
-        };
+        let (hover, select) = self.anim.widget(rect, hovered, active);
+        let rim = mix(
+            mix([0x6c5947, 0x4b4035], [0xd6b179, 0x93714a], select),
+            mix([0x9d8059, 0x6a5441], [0xf0c890, 0xae8758], select),
+            hover,
+        );
+        let well = mix(
+            mix([0x1b1816, 0x2b241e], [0x51402d, 0x342a20], select),
+            mix([0x28211b, 0x342920], [0x665139, 0x483624], select),
+            hover,
+        );
         self.gradient(rect, 4.0 * scale, rim, 1.0, 0.05);
         self.gradient(rect.inset(scale), 3.0 * scale, well, 1.0, 0.09);
     }
@@ -1464,9 +1523,9 @@ impl Canvas<'_> {
         grain: f32,
     ) {
         let ndc = vec2(2.0, -2.0) / self.screen;
-        let origin = rect.origin * ndc + vec2(-1.0, 1.0);
+        let origin = (rect.origin + self.offset) * ndc + vec2(-1.0, 1.0);
         let span = rect.size * ndc;
-        let [top, bottom] = colors.map(|rgb| rgba(rgb, opacity, self.srgb));
+        let [top, bottom] = colors.map(|rgb| rgba(rgb, opacity * self.alpha, self.srgb));
         self.quads.push(Quad {
             clip: [origin.x, origin.y, span.x, span.y],
             top,
@@ -1475,6 +1534,23 @@ impl Canvas<'_> {
             shape: [rect.size.x, rect.size.y, corner, grain],
         });
     }
+}
+
+/// Blends two pairs of top/bottom gradient colors.
+fn mix(from: [u32; 2], to: [u32; 2], t: f32) -> [u32; 2] {
+    [
+        mix_channel(from[0], to[0], t),
+        mix_channel(from[1], to[1], t),
+    ]
+}
+
+fn mix_channel(from: u32, to: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let from = ((from >> shift) & 0xff) as f32;
+        let to = ((to >> shift) & 0xff) as f32;
+        (from + (to - from) * t).round() as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 fn rgba(rgb: u32, opacity: f32, linear: bool) -> [f32; 4] {

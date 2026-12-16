@@ -45,5 +45,7 @@ fn character_fs(input: CharacterFragment) -> @location(0) vec4<f32> {
     let sky = mix(vec3(0.58, 0.59, 0.63), vec3(0.93, 0.99, 1.06), normal.y * 0.5 + 0.5);
     let edge = 1.0 - max(dot(normal, normalize(view.eye.xyz - input.position)), 0.0);
     let light = sky + vec3(0.49, 0.41, 0.32) * sun + vec3(0.12, 0.16, 0.20) * edge * edge;
-    return output_color(linear_rgb(input.color * grain_tone) * light);
+    let color = output_color(linear_rgb(input.color * grain_tone) * light);
+    // panels fade the character preview in through the unused effects channel
+    return vec4(color.rgb, color.a * view.effects.z);
 }

@@ -165,13 +165,14 @@ impl ApplicationHandler for App {
         }
         // The volumetric clouds drift with the wind, so any screen that shows the sky
         // (gameplay, pause, inventory, death) needs continuous redraws even when paused.
+        let now = Instant::now();
         let sky_visible = !game.hud.screen.shows_menu_background();
         let animating = game.world_running()
             || game.net.is_some()
             || sky_visible
+            || game.renderer.ui_animating()
             || matches!(game.hud.screen, Screen::Credits(_) | Screen::Network(_))
             || game.feedback.is_animating(game.last_frame);
-        let now = Instant::now();
         let mut deadline = None;
         if animating {
             if let Some(interval) = game.frame_interval() {

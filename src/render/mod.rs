@@ -2,6 +2,7 @@ mod character;
 mod debug_overlay;
 mod hud_atlas;
 mod hud_overlay;
+mod ui_anim;
 mod weapon;
 
 use std::{io::Cursor, str::FromStr, sync::Arc, time::Instant};
@@ -127,7 +128,7 @@ impl ViewUniform {
             right: (right * scale * aspect).extend(0.0).to_array(),
             up: (up * scale).extend(0.0).to_array(),
             viewport: [width, height, u8::from(config.format.is_srgb()) as f32, 0.0],
-            effects: [frame.effects.hurt, frame.effects.death, 0.0, 0.0],
+            effects: [frame.effects.hurt, frame.effects.death, 1.0, 0.0],
             highlight: frame
                 .highlight
                 .map_or([0.0; 4], |cell| cell.as_vec3().extend(1.0).to_array()),
@@ -150,7 +151,7 @@ impl ViewUniform {
         }
     }
 
-    fn preview(viewport: Rect, srgb: bool) -> Self {
+    fn preview(viewport: Rect, srgb: bool, alpha: f32) -> Self {
         let eye = vec3(0.0, 1.28, -3.2);
         let center = vec3(0.0, 0.91, 0.0);
         let half_height = 1.08;
@@ -171,7 +172,7 @@ impl ViewUniform {
             right: [0.0; 4],
             up: [0.0; 4],
             viewport: [viewport.size.x, viewport.size.y, u8::from(srgb) as f32, 0.0],
-            effects: [0.0; 4],
+            effects: [0.0, 0.0, alpha, 0.0],
             highlight: [0.0; 4],
             held_transform: Mat4::IDENTITY.to_cols_array_2d(),
             weapon_transform: Mat4::IDENTITY.to_cols_array_2d(),
@@ -273,6 +274,8 @@ impl MeshBuffers {
 
 struct Character {
     pipeline: wgpu::RenderPipeline,
+    /// Same mesh and shader, but alpha blended so the preview can fade in.
+    preview_pipeline: wgpu::RenderPipeline,
     mesh: MeshBuffers,
     hands_start: u32,
     pose: Uniform,
@@ -285,6 +288,12 @@ impl Character {
         pass.set_bind_group(1, &pose.binding, &[]);
         self.mesh
             .draw(pass, if hands { self.hands_start } else { 0 });
+    }
+
+    fn draw_preview(&self, pass: &mut wgpu::RenderPass<'_>, pose: &Uniform) {
+        pass.set_pipeline(&self.preview_pipeline);
+        pass.set_bind_group(1, &pose.binding, &[]);
+        self.mesh.draw(pass, 0);
     }
 }
 
@@ -826,10 +835,50 @@ impl Renderer {
             }],
             Some(true),
         );
+        let character_preview_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Character preview"),
+                layout: Some(&character_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("character_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: size_of::<CharacterVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &character::ATTRIBUTES,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("character_fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
         let appearance = Appearance::default();
         let explorer = CharacterMesh::explorer(appearance);
         let character = Character {
             pipeline: character_pipeline,
+            preview_pipeline: character_preview_pipeline,
             mesh: MeshBuffers::new(
                 &device,
                 "Character mesh",
@@ -1043,6 +1092,11 @@ impl Renderer {
             scale_factor,
             admin,
         )
+    }
+
+    /// Whether the menu overlay still has easing in flight and needs another frame.
+    pub fn ui_animating(&self) -> bool {
+        self.hud_overlay.ui_animating()
     }
 
     pub fn update_world(&mut self, mesh: &Mesh) {
@@ -1322,10 +1376,15 @@ impl Renderer {
             )),
             _ => None,
         };
+        let (preview_alpha, preview_offset) = self.hud_overlay.preview_entrance();
         if let Some((viewport, yaw)) = preview {
+            let viewport = Rect {
+                origin: viewport.origin + preview_offset,
+                ..viewport
+            };
             self.preview.camera.write(
                 &self.queue,
-                &ViewUniform::preview(viewport, self.config.format.is_srgb()),
+                &ViewUniform::preview(viewport, self.config.format.is_srgb(), preview_alpha),
             );
             let rotation = Mat4::from_rotation_y(yaw);
             let joints = self
@@ -1349,7 +1408,7 @@ impl Renderer {
                 1.0,
             );
             pass.set_bind_group(0, &self.preview.camera.binding, &[]);
-            self.character.draw(&mut pass, &self.preview.pose, false);
+            self.character.draw_preview(&mut pass, &self.preview.pose);
         }
         if dragging_stack {
             let mut pass = render_pass(
