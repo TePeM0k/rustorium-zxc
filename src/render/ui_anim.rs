@@ -15,6 +15,9 @@ use crate::hud::{Rect, Screen};
 const ENTER_SECONDS: f32 = 0.18;
 /// How far (in unscaled panel units) a panel travels while opening.
 const ENTER_SLIDE: f32 = 9.0;
+/// A settings tab's content fades in with a short horizontal slide.
+const SECTION_SECONDS: f32 = 0.14;
+const SECTION_SLIDE: f32 = 6.0;
 /// Exponential rates that settle a highlight in roughly 100-180 milliseconds.
 const HOVER_RATE: f32 = 26.0;
 const SELECT_RATE: f32 = 16.0;
@@ -44,12 +47,31 @@ struct Widget {
     seen: bool,
 }
 
+/// One page inside a screen. Changing `key` animates the content, while `order`
+/// gives the slide a direction: a page to the right enters from the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub key: u64,
+    pub order: i32,
+}
+
+#[derive(Clone, Copy)]
+struct SectionState {
+    key: u64,
+    order: i32,
+    entered: Instant,
+    /// +1 enters from the right, -1 from the left.
+    from: f32,
+    animate: bool,
+}
+
 pub struct UiAnimation {
     screen: Option<u64>,
     entered: Instant,
     last: Instant,
     step: f32,
     widgets: HashMap<u64, Widget>,
+    section: Option<SectionState>,
     active: bool,
 }
 
@@ -62,6 +84,7 @@ impl UiAnimation {
             last: now,
             step: 0.0,
             widgets: HashMap::new(),
+            section: None,
             active: false,
         }
     }
@@ -78,6 +101,60 @@ impl UiAnimation {
             self.screen = screen;
             self.entered = now;
             self.widgets.clear();
+            self.section = None;
+        }
+    }
+
+    /// Notices a page change inside the current screen. The first section of a
+    /// screen is not animated, because the panel entrance already covers it.
+    pub fn begin_section(&mut self, section: Option<Section>, now: Instant) {
+        let Some(section) = section else {
+            self.section = None;
+            return;
+        };
+        match &mut self.section {
+            Some(state) if state.key == section.key => state.order = section.order,
+            Some(state) => {
+                let from = (section.order - state.order).signum() as f32;
+                *state = SectionState {
+                    key: section.key,
+                    order: section.order,
+                    entered: now,
+                    from,
+                    animate: true,
+                };
+            }
+            None => {
+                self.section = Some(SectionState {
+                    key: section.key,
+                    order: section.order,
+                    entered: now,
+                    from: 0.0,
+                    animate: false,
+                });
+            }
+        }
+    }
+
+    /// Fade/slide values for the content of the current settings page.
+    pub fn section_enter(&mut self, now: Instant) -> Enter {
+        let Some(section) = &mut self.section else {
+            return Enter::VISIBLE;
+        };
+        if !section.animate {
+            return Enter::VISIBLE;
+        }
+        let elapsed = now.saturating_duration_since(section.entered).as_secs_f32();
+        let t = (elapsed / SECTION_SECONDS).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            section.animate = false;
+            return Enter::VISIBLE;
+        }
+        self.active = true;
+        let eased = 1.0 - (1.0 - t).powi(3);
+        Enter {
+            alpha: eased,
+            offset: vec2(section.from * (1.0 - eased) * SECTION_SLIDE, 0.0),
         }
     }
 
@@ -241,13 +318,43 @@ mod tests {
 
     #[test]
     fn inventory_and_chat_animate() {
-        assert_eq!(
-            screen_key(&Screen::Chat { resume_play: false }),
-            Some(10)
-        );
+        assert_eq!(screen_key(&Screen::Chat { resume_play: false }), Some(10));
         assert_eq!(
             screen_key(&Screen::Inventory(crate::hud::Inventory::open(false))),
             Some(9)
         );
+    }
+
+    #[test]
+    fn switching_settings_pages_fades_the_new_content() {
+        let mut animation = UiAnimation::new();
+        let start = Instant::now();
+        animation.begin(Some(8), start);
+        animation.begin_section(Some(Section { key: 0, order: 0 }), start);
+        // The first page is already visible: the panel entrance covers it.
+        assert_eq!(animation.section_enter(start).alpha, 1.0);
+        assert!(!animation.animating());
+
+        let switched = start + Duration::from_millis(16);
+        animation.begin(Some(8), switched);
+        animation.begin_section(Some(Section { key: 3, order: 3 }), switched);
+        let opening = animation.section_enter(switched);
+        assert!(opening.alpha < 0.01);
+        assert!(opening.offset.x > 0.0);
+        assert!(animation.animating());
+
+        let end = switched + Duration::from_millis(200);
+        animation.begin(Some(8), end);
+        animation.begin_section(Some(Section { key: 3, order: 3 }), end);
+        let done = animation.section_enter(end);
+        assert_eq!(done.alpha, 1.0);
+        assert_eq!(done.offset, Vec2::ZERO);
+        assert!(!animation.animating());
+
+        // Moving back to a tab on the left enters from the left.
+        let back = end + Duration::from_millis(16);
+        animation.begin(Some(8), back);
+        animation.begin_section(Some(Section { key: 0, order: 0 }), back);
+        assert!(animation.section_enter(back).offset.x < 0.0);
     }
 }

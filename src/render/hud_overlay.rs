@@ -20,7 +20,7 @@ use crate::{
 use super::{
     Frame,
     hud_atlas::{ATLAS_SIZE, HudArt, Mask},
-    ui_anim::{self, UiAnimation},
+    ui_anim::{self, Section, UiAnimation},
 };
 
 const INK: u32 = 0xf2e5cf;
@@ -166,6 +166,14 @@ impl HudOverlay {
         self.quads.clear();
         let hud = frame.hud;
         self.anim.begin(ui_anim::screen_key(&hud.screen), frame.now);
+        let section = match &hud.screen {
+            Screen::Settings(menu) => Some(Section {
+                key: menu.page as u64,
+                order: menu.page as i32,
+            }),
+            _ => None,
+        };
+        self.anim.begin_section(section, frame.now);
         let mut canvas = Canvas {
             quads: &mut self.quads,
             art: &self.art,
@@ -296,8 +304,25 @@ impl Canvas<'_> {
         self.offset = enter.offset;
     }
 
+    /// Applies the settings-page transition to the content only. Returns the
+    /// panel transform so the tabs and footer can stay put while it plays.
+    fn begin_content(&mut self) -> (f32, Vec2) {
+        let enter = self.anim.section_enter(self.now);
+        let saved = (self.alpha, self.offset);
+        self.alpha *= enter.alpha;
+        self.offset += enter.offset;
+        saved
+    }
+
+    fn end_content(&mut self, saved: (f32, Vec2)) {
+        (self.alpha, self.offset) = saved;
+    }
+
     fn dim(&mut self) {
-        let offset = std::mem::take(&mut self.offset);
+        // The backdrop is already dark while a panel fades in. Fading it from
+        // zero as well would flash the world bright through the sides.
+        let (alpha, offset) = (self.alpha, std::mem::take(&mut self.offset));
+        self.alpha = 1.0;
         self.gradient(
             Rect {
                 origin: Vec2::ZERO,
@@ -308,6 +333,7 @@ impl Canvas<'_> {
             0.76,
             0.0,
         );
+        self.alpha = alpha;
         self.offset = offset;
     }
 
@@ -1037,6 +1063,8 @@ impl Canvas<'_> {
             self.slot(tab, s, menu.page == page, hovered(tab));
             self.centered_text(page.label(), tab.center(), s, INK);
         }
+        // Only the page body fades and slides; the frame and tabs stay put.
+        let content = self.begin_content();
         for &slider in menu.page.sliders() {
             let row = layout.slider_row(slider);
             self.slot(row, s, menu.slider == Some(slider), hovered(row));
@@ -1146,12 +1174,6 @@ impl Canvas<'_> {
                     s,
                 );
             }
-        }
-        self.fill(layout.settings_rect(24.0, 433.0, 618.0, 1.0), 0.0, 0x5c4b38);
-        let back = layout.settings_back();
-        self.slot(back, s, false, hovered(back));
-        self.centered_text("Назад", back.center(), 0.94 * s, INK);
-        if menu.page == SettingsPage::Keys {
             let hint = if menu.invalid_key {
                 "Эту клавишу нельзя назначить. Попробуйте другую."
             } else if menu.binding.is_some() {
@@ -1166,6 +1188,11 @@ impl Canvas<'_> {
                 SECONDARY,
             );
         }
+        self.end_content(content);
+        self.fill(layout.settings_rect(24.0, 433.0, 618.0, 1.0), 0.0, 0x5c4b38);
+        let back = layout.settings_back();
+        self.slot(back, s, false, hovered(back));
+        self.centered_text("Назад", back.center(), 0.94 * s, INK);
     }
 
     fn chat(&mut self, hud: &Hud, layout: &HudLayout, open: bool) {
